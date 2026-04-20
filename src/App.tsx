@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import * as pdfjsLib from 'pdfjs-dist';
-import { TTSEngine, type ModelStatus, type ProgressEvent as TtsProgressEvent } from './tts';
+import { TTSEngine, deleteModelFromStorage, type ModelStatus, type ProgressEvent as TtsProgressEvent } from './tts';
 
 /* ------------------------------------------------------------------ */
 /* WAV helper — wrap Float32 PCM so <audio> can play it (preservesPitch) */
@@ -433,6 +433,25 @@ export default function App() {
 
   const updateSettings = (patch: Partial<Settings>) => setSettings(s => ({ ...s, ...patch }));
 
+  const handleDeleteModel = async () => {
+    haltPlayback();
+    // Delete files from storage
+    await deleteModelFromStorage();
+    // Reset the engine singleton so next init() re-downloads
+    TTSEngine.getInstance().reset();
+    setModelStatus('idle');
+    setModelProgress(null);
+    setModelError(null);
+    // Re-init immediately so the download starts fresh
+    const engine = TTSEngine.getInstance();
+    engine
+      .init(
+        (p) => setModelProgress(p),
+        (s) => { setModelStatus(s); if (s === 'ready') setModelProgress(null); }
+      )
+      .catch((err) => { setModelError(err.message); setModelStatus('error'); });
+  };
+
   const triggerUpload = () => fileInputRef.current?.click();
 
   /* -------- derived view props -------- */
@@ -588,6 +607,8 @@ export default function App() {
             <SettingsView
               settings={settings}
               onChange={updateSettings}
+              modelStatus={modelStatus}
+              onDeleteModel={handleDeleteModel}
             />
           )}
         </div>
@@ -1569,7 +1590,24 @@ const MobileAudioDock: React.FC<{
 const SettingsView: React.FC<{
   settings: Settings;
   onChange: (patch: Partial<Settings>) => void;
-}> = ({ settings, onChange }) => {
+  modelStatus: ModelStatus;
+  onDeleteModel: () => void;
+}> = ({ settings, onChange, modelStatus, onDeleteModel }) => {
+  const [confirmDelete, setConfirmDelete] = React.useState(false);
+
+  const statusLabel: Record<ModelStatus, string> = {
+    idle:         'Not downloaded',
+    initializing: 'Downloading…',
+    ready:        'Cached on device',
+    error:        'Download failed',
+  };
+  const statusColor: Record<ModelStatus, string> = {
+    idle:         'text-on-surface-variant',
+    initializing: 'text-secondary',
+    ready:        'text-tertiary',
+    error:        'text-error',
+  };
+
   return (
     <div className="p-4 md:p-8 lg:p-12 max-w-5xl space-y-8 md:space-y-10">
       <div>
@@ -1708,6 +1746,89 @@ const SettingsView: React.FC<{
         </div>
       </section>
 
+      {/* Model Storage */}
+      <section className="grid grid-cols-12 gap-6 items-start">
+        <div className="col-span-12 md:col-span-4">
+          <h3 className="font-headline font-semibold">Voice Model</h3>
+          <p className="text-sm text-on-surface-variant mt-2 font-label">
+            The Kokoro AI model (~88 MB) is stored in your browser's private file system (OPFS) — it survives cache clears and works offline forever.
+          </p>
+        </div>
+        <div className="col-span-12 md:col-span-8 bg-surface-container-low rounded-2xl p-6 space-y-4">
+          {/* Status row */}
+          <div className="flex items-center gap-3">
+            <div className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 ${
+              modelStatus === 'ready' ? 'bg-tertiary-container/40' :
+              modelStatus === 'initializing' ? 'bg-secondary-container' :
+              modelStatus === 'error' ? 'bg-error-container/40' :
+              'bg-surface-container'
+            }`}>
+              <Icon
+                name={
+                  modelStatus === 'ready' ? 'check_circle' :
+                  modelStatus === 'initializing' ? 'downloading' :
+                  modelStatus === 'error' ? 'error_outline' :
+                  'cloud_download'
+                }
+                className={`text-[20px] ${statusColor[modelStatus]} ${modelStatus === 'initializing' ? 'animate-pulse' : ''}`}
+              />
+            </div>
+            <div className="min-w-0">
+              <div className="font-semibold font-label text-sm">Kokoro 82M · ONNX q8</div>
+              <div className={`text-xs font-label mt-0.5 ${statusColor[modelStatus]}`}>
+                {statusLabel[modelStatus]}
+              </div>
+            </div>
+          </div>
+
+          {/* Info rows */}
+          <div className="space-y-2">
+            {[
+              { label: 'Storage location', value: 'Origin Private File System (OPFS)' },
+              { label: 'Persists after cache clear', value: 'Yes' },
+              { label: 'Download size', value: '~88 MB (one time only)' },
+              { label: 'Runs on', value: 'WebGPU (fast) or WASM (fallback)' },
+            ].map(row => (
+              <div key={row.label} className="flex justify-between items-center py-1 border-b border-surface-container last:border-0">
+                <span className="text-xs text-on-surface-variant font-label">{row.label}</span>
+                <span className="text-xs font-label font-medium">{row.value}</span>
+              </div>
+            ))}
+          </div>
+
+          {/* Delete / Re-download */}
+          {modelStatus === 'ready' && (
+            confirmDelete ? (
+              <div className="flex items-center gap-3 p-3 rounded-xl bg-error-container/30">
+                <span className="flex-1 text-xs font-label text-on-surface">
+                  Delete model? It will re-download next time.
+                </span>
+                <button
+                  onClick={() => { setConfirmDelete(false); onDeleteModel(); }}
+                  className="px-3 py-1.5 rounded-full bg-error text-on-primary text-xs font-semibold font-label hover:opacity-90 active:scale-95 transition"
+                >
+                  Delete
+                </button>
+                <button
+                  onClick={() => setConfirmDelete(false)}
+                  className="px-3 py-1.5 rounded-full bg-surface-container text-on-surface text-xs font-semibold font-label hover:bg-surface-container-high active:scale-95 transition"
+                >
+                  Cancel
+                </button>
+              </div>
+            ) : (
+              <button
+                onClick={() => setConfirmDelete(true)}
+                className="flex items-center gap-2 text-sm font-label text-on-surface-variant hover:text-error transition-colors min-h-[44px]"
+              >
+                <Icon name="delete_outline" className="text-[18px]" />
+                Remove model from device
+              </button>
+            )
+          )}
+        </div>
+      </section>
+
       {/* About / local */}
       <section className="grid grid-cols-12 gap-6 items-start">
         <div className="col-span-12 md:col-span-4">
@@ -1724,7 +1845,7 @@ const SettingsView: React.FC<{
             <div>
               <div className="font-semibold">Local Runtime</div>
               <div className="text-xs text-on-surface-variant font-label">
-                PDF parsing happens in-browser; TTS runs against your configured local engine.
+                PDF parsing and AI narration run entirely in your browser — no server, no cloud.
               </div>
             </div>
           </div>

@@ -21,6 +21,21 @@ export interface ProgressEvent {
 type PendingResolve = (value: { audio: ArrayBuffer; sampleRate: number }) => void;
 type PendingReject  = (reason: Error) => void;
 
+/** Delete all model files from OPFS (and fall back to clearing Cache API). */
+export async function deleteModelFromStorage(): Promise<void> {
+  // 1. OPFS — this is where the worker stores files when supported
+  if ('storage' in navigator && 'getDirectory' in navigator.storage) {
+    try {
+      const root = await navigator.storage.getDirectory();
+      await root.removeEntry('hf-model-cache', { recursive: true });
+    } catch { /* dir may not exist */ }
+  }
+  // 2. Cache API fallback — clear the transformers-cache bucket too
+  try {
+    if ('caches' in self) await caches.delete('transformers-cache');
+  } catch { /* ignore */ }
+}
+
 export class TTSEngine {
   private static _instance: TTSEngine | null = null;
 
@@ -122,6 +137,21 @@ export class TTSEngine {
   cancel(id: string) {
     if (this.worker) this.worker.postMessage({ type: 'cancel', id });
     this.pending.delete(id);
+  }
+
+  /**
+   * Tear down the worker and reset the singleton so the next call to
+   * getInstance() + init() starts fresh (re-downloads if model was deleted).
+   */
+  reset() {
+    try { this.worker?.terminate(); } catch { /* ignore */ }
+    this.worker = null;
+    this.status = 'idle';
+    this.pending.forEach(({ reject }) => reject(new Error('Engine reset.')));
+    this.pending.clear();
+    this.initResolvers = [];
+    this.initRejectors = [];
+    TTSEngine._instance = null;
   }
 
   /* ------- private ------- */
