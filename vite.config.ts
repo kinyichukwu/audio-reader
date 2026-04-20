@@ -66,11 +66,7 @@ export default defineConfig({
       },
     }),
   ],
-  server: {
-    // Cross-Origin Isolation required for WebGPU / SharedArrayBuffer
-    headers: {
-      'Cross-Origin-Opener-Policy': 'same-origin',
-      'Cross-Origin-Embedder-Policy': 'require-corp',
-    },
-  },
+  // No cross-origin-isolation headers — they block Google Fonts' icon files
+  // and WebGPU works fine without them. WASM falls back to single-threaded,
+  // which is still fast enough in practice for sentence-sized TTS.
 })

@@ -138,13 +138,16 @@ self.onmessage = async (event: MessageEvent) => {
   /* ---- init ---- */
   if (msg.type === 'init') {
     const usingOPFS = installOPFSCache();
-    console.log(`[tts.worker] Storage: ${usingOPFS ? 'OPFS (persistent)' : 'Cache API (default)'}`);
+    // fp16 on WebGPU gives noticeably better audio than q8 at a small size cost.
+    // q8 stays on WASM where fp16 is too slow.
+    const dtype = msg.device === 'webgpu' ? 'fp16' : 'q8';
+    console.log(`[tts.worker] Device: ${msg.device} · dtype: ${dtype} · storage: ${usingOPFS ? 'OPFS' : 'Cache API'}`);
 
     try {
       tts = await KokoroTTS.from_pretrained(
         'onnx-community/Kokoro-82M-v1.0-ONNX',
         {
-          dtype: 'q8',
+          dtype,
           device: msg.device,
           progress_callback: (p: any) => {
             if (p.status === 'progress') {
@@ -178,7 +181,16 @@ self.onmessage = async (event: MessageEvent) => {
     try {
       const result = await tts.generate(msg.text, { voice: msg.voice as any });
       if (cancelledIds.has(msg.id)) { cancelledIds.delete(msg.id); return; }
-      const audioBuffer = result.audio.buffer.slice(0) as ArrayBuffer;
+
+      // result.audio is a Float32Array — it is a VIEW on a larger buffer
+      // (kokoro-js uses pooled allocations). We must copy just the real samples,
+      // otherwise the main thread reads garbage bytes past the valid range
+      // and the audio sounds distorted / noisy.
+      const src = result.audio as Float32Array;
+      const clean = new Float32Array(src.length);
+      clean.set(src);
+      const audioBuffer = clean.buffer as ArrayBuffer;
+
       const sampleRate: number = (result as any).sampling_rate ?? 24000;
       self.postMessage(
         { type: 'result', id: msg.id, audio: audioBuffer, sampleRate },

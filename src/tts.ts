@@ -47,18 +47,28 @@ export class TTSEngine {
   private onProgressCb: ((e: ProgressEvent) => void) | null = null;
   private onStatusCb: ((s: ModelStatus) => void) | null = null;
   private idCounter = 0;
+  private currentDevice: 'webgpu' | 'wasm' = 'wasm';
+  private fallbackTried = false;
 
   static getInstance(): TTSEngine {
     if (!TTSEngine._instance) TTSEngine._instance = new TTSEngine();
     return TTSEngine._instance;
   }
 
-  /** Returns true if WebGPU looks available in this browser. */
+  /**
+   * Returns true if WebGPU is available AND the adapter supports fp16.
+   * iOS Safari + some Android GPUs have WebGPU but lack shader-f16 — fp16
+   * inference fails on them, so we must fall back to WASM.
+   */
   static async supportsWebGPU(): Promise<boolean> {
     try {
       if (!('gpu' in navigator)) return false;
       const adapter = await (navigator as any).gpu.requestAdapter();
-      return !!adapter;
+      if (!adapter) return false;
+      // Require fp16 support — otherwise kokoro-js fp16 inference will fail
+      const features = adapter.features as Set<string> | undefined;
+      if (!features || !features.has('shader-f16')) return false;
+      return true;
     } catch {
       return false;
     }
@@ -93,15 +103,28 @@ export class TTSEngine {
     this._setStatus('initializing');
 
     const device = (await TTSEngine.supportsWebGPU()) ? 'webgpu' : 'wasm';
+    this.currentDevice = device;
+    this._spawnWorker(device);
 
+    return new Promise<void>((res, rej) => {
+      this.initResolvers.push(res);
+      this.initRejectors.push(rej);
+    });
+  }
+
+  private _spawnWorker(device: 'webgpu' | 'wasm') {
     this.worker = new Worker(
       new URL('./tts.worker.ts', import.meta.url),
       { type: 'module' }
     );
-
     this.worker.onmessage = (e: MessageEvent) => this._handleMessage(e.data);
     this.worker.onerror   = (e: ErrorEvent) => {
       const err = new Error(e.message || 'Worker error');
+      // If WebGPU worker crashed and we haven't tried WASM, fall back
+      if (this.currentDevice === 'webgpu' && !this.fallbackTried) {
+        this._fallbackToWasm();
+        return;
+      }
       this._setStatus('error');
       this.initRejectors.forEach(r => r(err));
       this.initRejectors = [];
@@ -109,13 +132,15 @@ export class TTSEngine {
       this.pending.forEach(({ reject }) => reject(err));
       this.pending.clear();
     };
-
     this.worker.postMessage({ type: 'init', device });
+  }
 
-    return new Promise<void>((res, rej) => {
-      this.initResolvers.push(res);
-      this.initRejectors.push(rej);
-    });
+  private _fallbackToWasm() {
+    console.warn('[TTSEngine] WebGPU init failed — falling back to WASM');
+    this.fallbackTried = true;
+    this.currentDevice = 'wasm';
+    try { this.worker?.terminate(); } catch { /* ignore */ }
+    this._spawnWorker('wasm');
   }
 
   /**
@@ -147,6 +172,7 @@ export class TTSEngine {
     try { this.worker?.terminate(); } catch { /* ignore */ }
     this.worker = null;
     this.status = 'idle';
+    this.fallbackTried = false;
     this.pending.forEach(({ reject }) => reject(new Error('Engine reset.')));
     this.pending.clear();
     this.initResolvers = [];
@@ -189,7 +215,11 @@ export class TTSEngine {
           const entry = this.pending.get(data.id);
           if (entry) { this.pending.delete(data.id); entry.reject(err); }
         } else {
-          // global init error
+          // Global init error — try WASM fallback once before giving up
+          if (this.currentDevice === 'webgpu' && !this.fallbackTried) {
+            this._fallbackToWasm();
+            break;
+          }
           this._setStatus('error');
           this.initRejectors.forEach(r => r(err));
           this.initRejectors = [];
