@@ -9,6 +9,8 @@ import {
   type ModelStatus,
   type ProgressEvent as TtsProgressEvent,
 } from './tts';
+import { WebAudioPlayer, type PlayHandle } from './player';
+import { watchInstallState, type InstallState } from './install';
 
 /* ------------------------------------------------------------------ */
 /* Types & constants                                                   */
@@ -74,18 +76,28 @@ const SPEED_PRESETS = [1, 1.25, 1.5, 2];
 /* Helpers                                                             */
 /* ------------------------------------------------------------------ */
 const generateThumbnail = async (pdf: any): Promise<string> => {
+  let canvas: HTMLCanvasElement | null = null;
+  let page: any = null;
   try {
-    const page = await pdf.getPage(1);
-    const viewport = page.getViewport({ scale: 0.4 });
-    const canvas = document.createElement('canvas');
+    page = await pdf.getPage(1);
+    // Keep this low — a full-quality thumbnail on mobile can blow ~20 MB on
+    // its own and trigger iOS Safari to discard the tab during file pick.
+    const viewport = page.getViewport({ scale: 0.25 });
+    canvas = document.createElement('canvas');
     canvas.width = viewport.width;
     canvas.height = viewport.height;
     const ctx = canvas.getContext('2d');
     if (!ctx) return '';
     await page.render({ canvasContext: ctx, viewport }).promise;
-    return canvas.toDataURL('image/jpeg', 0.72);
+    const dataUrl = canvas.toDataURL('image/jpeg', 0.65);
+    return dataUrl;
   } catch {
     return '';
+  } finally {
+    // Explicitly drop the page ref + zero out the canvas so the render
+    // buffer is eligible for GC before we move on to text extraction.
+    try { page?.cleanup(); } catch { /* ignore */ }
+    if (canvas) { canvas.width = 0; canvas.height = 0; }
   }
 };
 
@@ -144,17 +156,40 @@ export default function App() {
   const [uploadBusy, setUploadBusy] = useState(false);
   const [dropActive, setDropActive] = useState(false);
 
+  // PWA install state — drives the "Install for best mobile experience"
+  // CTA. See src/install.ts for platform handling.
+  const [install, setInstall] = useState<InstallState | null>(null);
+  const [installDismissed, setInstallDismissed] = useState<boolean>(
+    () => localStorage.getItem('aa-install-dismissed') === '1'
+  );
+  useEffect(() => watchInstallState(setInstall), []);
+
   const textContainerRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const currentAudioRef = useRef<HTMLAudioElement | null>(null);
+  // Web Audio playback state — replaces the HTMLAudioElement pipeline.
+  // See src/player.ts for why this matters for mobile audio quality.
+  const playerRef = useRef<WebAudioPlayer | null>(null);
+  const currentHandleRef = useRef<PlayHandle | null>(null);
   const isPlayingRef = useRef(false);
   const playbackRateRef = useRef(settings.speed);
   const voiceRef = useRef(settings.voice);
   const activeGenerationId = useRef(0);
 
-  // Cache blob URLs per (docId, sentenceIdx, voice)
-  const audioCacheRef = useRef<Map<string, string | null>>(new Map());
+  // Cache raw WAV blobs per (docId, sentenceIdx, voice). We store Blob
+  // (not blob URL) to avoid leaking object URLs and to let decodeAudioData
+  // work on a fresh ArrayBuffer each time.
+  const audioCacheRef = useRef<Map<string, Blob | null>>(new Map());
   const PRELOAD_AHEAD_COUNT = 3;
+
+  // Bounded AudioBuffer cache so we don't redecode the same sentence.
+  // ~0.5 MB per sentence — cap at 12 sentences (~6 MB), LRU-evicted.
+  const decodedCacheRef = useRef<Map<string, AudioBuffer>>(new Map());
+  const DECODED_CACHE_MAX = 12;
+
+  const getPlayer = useCallback(() => {
+    if (!playerRef.current) playerRef.current = new WebAudioPlayer();
+    return playerRef.current;
+  }, []);
 
   const activeDoc = useMemo(
     () => documents.find(d => d.id === activeDocId) || null,
@@ -162,7 +197,13 @@ export default function App() {
   );
   const textChunks = activeDoc?.textChunks ?? [];
 
-  /* -------- Load the selected Piper voice on mount -------- */
+  /* -------- Lazy voice loader --------
+   * Piper is ~63 MB in RAM once initialized. We do NOT load it on mount —
+   * on iOS Safari, the file picker opens the Files app full-screen and
+   * suspends our page. If memory is tight, iOS kills the tab; returning
+   * triggers a fresh navigation (looks like a "refresh" to the user).
+   * By waiting until the first play we keep the tab lean during file pick.
+   */
   const loadVoice = useCallback((voiceId: string) => {
     const engine = TTSEngine.getInstance();
     setModelError(null);
@@ -178,26 +219,53 @@ export default function App() {
       });
   }, []);
 
-  useEffect(() => {
-    loadVoice(settings.voice);
+  /** Ensure the current voice is ready. No-op if already loaded. */
+  const ensureVoiceReady = useCallback(async () => {
+    const engine = TTSEngine.getInstance();
+    if (engine.getStatus() === 'ready' && engine.getCurrentVoiceId() === normalizeVoiceId(settings.voice)) return;
+    await loadVoice(settings.voice);
+  }, [settings.voice, loadVoice]);
+
+  /* -------- MediaSession (lock-screen + hardware controls) --------
+   * Installed PWAs on iOS show these as lock-screen transport controls,
+   * and Android exposes them in the notification shade and on Bluetooth
+   * headphones. They also keep the tab/app audible when the screen locks
+   * — without this the OS pauses our audio after a few seconds.
+   */
+  const updateMediaSession = useCallback(() => {
+    if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) return;
+    const ms = navigator.mediaSession;
+    ms.metadata = new MediaMetadata({
+      title: activeDoc?.name?.replace(/\.pdf$/i, '') ?? 'Auditory Architect',
+      artist: VOICES.find((v) => v.id === settings.voice)?.name ?? 'Piper',
+      album: 'Auditory Architect',
+      artwork: activeDoc?.thumbnail
+        ? [{ src: activeDoc.thumbnail, sizes: '256x256', type: 'image/jpeg' }]
+        : undefined,
+    });
+    ms.playbackState = isPlaying ? 'playing' : 'paused';
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [activeDoc?.name, activeDoc?.thumbnail, settings.voice, isPlaying]);
+
+  useEffect(() => { updateMediaSession(); }, [updateMediaSession]);
 
   /* -------- persistence & live rate sync -------- */
   useEffect(() => {
     try { localStorage.setItem('aa-settings', JSON.stringify(settings)); } catch {}
     playbackRateRef.current = settings.speed;
-    if (currentAudioRef.current) currentAudioRef.current.playbackRate = settings.speed;
-    // When the voice changes, invalidate the sentence cache and load the
-    // new model (may trigger a ~20 MB download on first use).
+    // Live rate change: applies to currently-playing and scheduled sources.
+    // (At 1x this is a no-op; at >1x pitch rises mildly — trade-off for
+    // clean mobile audio, see src/player.ts.)
+    playerRef.current?.setRate(settings.speed);
+    // When the voice changes, invalidate the sentence cache. We do NOT
+    // proactively load the new voice here — lazy-load on next play keeps
+    // mobile memory pressure in check.
     if (voiceRef.current !== settings.voice) {
       voiceRef.current = settings.voice;
-      // Revoke old blob URLs
-      audioCacheRef.current.forEach((url) => { if (url) URL.revokeObjectURL(url); });
       audioCacheRef.current.clear();
-      loadVoice(settings.voice);
+      decodedCacheRef.current.clear();
     }
-  }, [settings, loadVoice]);
+  }, [settings]);
 
   useEffect(() => {
     localStorage.setItem('aa-listened-min', String(totalListenedMin));
@@ -216,25 +284,47 @@ export default function App() {
     isPlayingRef.current = false;
     setIsPlaying(false);
     setLoading(false);
-    if (currentAudioRef.current) {
-      try {
-        currentAudioRef.current.onended = null;
-        currentAudioRef.current.pause();
-        currentAudioRef.current.src = '';
-      } catch {}
-      currentAudioRef.current = null;
-    }
+    currentHandleRef.current?.stop();
+    currentHandleRef.current = null;
+    playerRef.current?.stopAll();
   }, []);
 
   const cacheKey = (docId: string, idx: number) => `${voiceRef.current}|${docId}:${idx}`;
 
-  const fetchAudioUrl = async (text: string): Promise<string | null> => {
+  /** Synthesize (and cache) a sentence as a raw WAV Blob. */
+  const fetchAudioBlob = async (text: string): Promise<Blob | null> => {
     try {
       const engine = TTSEngine.getInstance();
-      const blob = await engine.generate(text);
-      return URL.createObjectURL(blob);
+      return await engine.generate(text);
     } catch (err) {
       console.warn('[TTS] generate error:', err);
+      return null;
+    }
+  };
+
+  /**
+   * Decode + cache an AudioBuffer. LRU-evict when the cache is full so
+   * long documents don't blow out memory (each AudioBuffer is ~0.5 MB).
+   */
+  const getDecodedBuffer = async (key: string, blob: Blob): Promise<AudioBuffer | null> => {
+    const cached = decodedCacheRef.current.get(key);
+    if (cached) {
+      // Bump to "most recently used" by reinserting.
+      decodedCacheRef.current.delete(key);
+      decodedCacheRef.current.set(key, cached);
+      return cached;
+    }
+    try {
+      const buffer = await getPlayer().decode(blob);
+      // Evict oldest if over cap
+      if (decodedCacheRef.current.size >= DECODED_CACHE_MAX) {
+        const firstKey = decodedCacheRef.current.keys().next().value;
+        if (firstKey) decodedCacheRef.current.delete(firstKey);
+      }
+      decodedCacheRef.current.set(key, buffer);
+      return buffer;
+    } catch (err) {
+      console.warn('[Player] decode failed:', err);
       return null;
     }
   };
@@ -244,8 +334,8 @@ export default function App() {
       const k = cacheKey(docId, i);
       if (!audioCacheRef.current.has(k)) {
         audioCacheRef.current.set(k, null);
-        fetchAudioUrl(chunks[i]).then((url) => {
-          if (url) audioCacheRef.current.set(k, url);
+        fetchAudioBlob(chunks[i]).then((blob) => {
+          if (blob) audioCacheRef.current.set(k, blob);
           else audioCacheRef.current.delete(k);
         });
       }
@@ -262,64 +352,70 @@ export default function App() {
     setCurrentIndex(index);
     setLoading(true);
 
+    // Fetch the raw WAV blob (may need to synthesize).
     const key = cacheKey(docId, index);
-    let url = audioCacheRef.current.get(key) ?? null;
-    if (!url) {
-      url = await fetchAudioUrl(chunks[index]);
-      if (url) audioCacheRef.current.set(key, url);
+    let blob = audioCacheRef.current.get(key) ?? null;
+    if (!blob) {
+      blob = await fetchAudioBlob(chunks[index]);
+      if (blob) audioCacheRef.current.set(key, blob);
     }
     if (genId !== activeGenerationId.current) return;
+    if (!blob) { haltPlayback(); return; }
 
-    if (url) {
-      const audio = new Audio();
-      (audio as any).preservesPitch = true;
-      (audio as any).mozPreservesPitch = true;
-      (audio as any).webkitPreservesPitch = true;
-      audio.src = url;
-      audio.playbackRate = playbackRateRef.current;
-      audio.onended = () => {
-        if (genId === activeGenerationId.current && isPlayingRef.current) {
-          setTotalListenedMin((m) => m + 0); // time tracking handled at minute granularity
-          playSentence(docId, chunks, index + 1, genId);
-        }
-      };
-      if (currentAudioRef.current) {
-        try {
-          currentAudioRef.current.onended = null;
-          currentAudioRef.current.pause();
-        } catch {}
+    // Decode to an AudioBuffer and schedule on the Web Audio graph.
+    const buffer = await getDecodedBuffer(key, blob);
+    if (genId !== activeGenerationId.current) return;
+    if (!buffer) { haltPlayback(); return; }
+
+    // Stop the previous source before scheduling the next — we only want
+    // one sentence playing at a time (the scheduler handles gaplessness,
+    // but on a skip/seek we also arrive here and need to preempt).
+    currentHandleRef.current?.stop();
+
+    const handle = await getPlayer().play(buffer, () => {
+      if (genId === activeGenerationId.current && isPlayingRef.current) {
+        playSentence(docId, chunks, index + 1, genId);
       }
-      currentAudioRef.current = audio;
-      audio.play().catch(() => {});
-      setLoading(false);
-      preloadSentences(docId, index + 1, chunks);
+    });
+    currentHandleRef.current = handle;
+    setLoading(false);
+    preloadSentences(docId, index + 1, chunks);
 
-      setDocuments((docs) =>
-        docs.map((d) => (d.id === docId ? { ...d, lastReadIndex: index } : d))
-      );
-    } else {
-      setLoading(false);
-      haltPlayback();
-    }
+    setDocuments((docs) =>
+      docs.map((d) => (d.id === docId ? { ...d, lastReadIndex: index } : d))
+    );
   };
 
   const playFromIndex = (index: number) => {
     if (!activeDoc) return;
+    // iOS gesture-window unlock MUST be synchronous. Anything after the
+    // first `await` on iOS loses the gesture, so prime the AudioContext
+    // here before haltPlayback / ensureVoiceReady can yield the thread.
+    getPlayer().unlock();
     haltPlayback();
     const genId = Date.now();
     activeGenerationId.current = genId;
     isPlayingRef.current = true;
     setIsPlaying(true);
-    playSentence(activeDoc.id, activeDoc.textChunks, index, genId);
+    // Kick off voice load (no-op if ready). playSentence waits on loading
+    // state via fetchAudioUrl → engine.generate, which throws until ready;
+    // ensureVoiceReady gates that.
+    ensureVoiceReady().then(() => {
+      // User may have paused while the model was downloading
+      if (activeGenerationId.current !== genId) return;
+      playSentence(activeDoc.id, activeDoc.textChunks, index, genId);
+    });
   };
 
   const togglePlayPause = () => {
     if (!activeDoc) return;
-    if (modelStatus === 'initializing') return;
-    if (modelStatus === 'error') {
-      loadVoice(settings.voice).then(() => playFromIndex(currentIndex));
-      return;
-    }
+    // Prime iOS AudioContext unlock within the user gesture — must run
+    // BEFORE any await (voice download can take 10–30 s, well past the
+    // gesture-validity window). Idempotent after the first call.
+    getPlayer().unlock();
+    // During voice download, isPlayingRef is already true (set eagerly in
+    // playFromIndex), so pressing the button again cleanly halts the
+    // pending ensureVoiceReady().then() by bumping activeGenerationId.
     if (isPlayingRef.current) haltPlayback();
     else playFromIndex(currentIndex);
   };
@@ -331,23 +427,74 @@ export default function App() {
     else setCurrentIndex(next);
   };
 
-  /* -------- upload handling -------- */
+  /* -------- Wire MediaSession action handlers --------
+   * Must re-register when the callbacks' closed-over state (activeDoc,
+   * currentIndex, settings.voice) changes, because the handlers capture
+   * these via closure.
+   */
+  useEffect(() => {
+    if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) return;
+    const ms = navigator.mediaSession;
+    const safeSet = (action: MediaSessionAction, handler: (() => void) | null) => {
+      try { ms.setActionHandler(action, handler as any); } catch { /* unsupported — ignore */ }
+    };
+    safeSet('play', () => togglePlayPause());
+    safeSet('pause', () => togglePlayPause());
+    safeSet('previoustrack', () => stepBy(-1));
+    safeSet('nexttrack', () => stepBy(1));
+    safeSet('seekbackward', () => stepBy(-1));
+    safeSet('seekforward', () => stepBy(1));
+    return () => {
+      safeSet('play', null);
+      safeSet('pause', null);
+      safeSet('previoustrack', null);
+      safeSet('nexttrack', null);
+      safeSet('seekbackward', null);
+      safeSet('seekforward', null);
+    };
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeDocId, currentIndex, settings.voice]);
+
+  /* -------- upload handling --------
+   * Mobile memory discipline: on iOS Safari the tab can be discarded while
+   * the file picker is open. We keep the upload path as lean as possible:
+   *   - release the raw ArrayBuffer once pdf.js has it
+   *   - generate thumbnail BEFORE extracting full text so the heavier
+   *     text-content work isn't holding a canvas alive too
+   *   - `pdf.destroy()` as soon as we have what we need, freeing the
+   *     internal worker's page caches
+   *   - auto-play is gated on `ensureVoiceReady` (the 63 MB Piper load
+   *     happens after the PDF is cleaned up, not on top of it)
+   */
   const processFile = async (file: File) => {
     haltPlayback();
     setUploadBusy(true);
+    let pdf: any = null;
     try {
-      const arrayBuffer = await file.arrayBuffer();
-      const pdf = await pdfjsLib.getDocument({ data: arrayBuffer }).promise;
+      let arrayBuffer: ArrayBuffer | null = await file.arrayBuffer();
+      pdf = await pdfjsLib.getDocument({ data: arrayBuffer }).promise;
+      arrayBuffer = null; // pdf.js has taken ownership — let the GC reclaim it
+
+      // Thumbnail first (small, quick), then stream-extract text and drop
+      // each page reference as we go so pdf.js can free its render cache.
+      const thumbnail = await generateThumbnail(pdf);
+
       let fullText = '';
       for (let i = 1; i <= pdf.numPages; i++) {
         const page = await pdf.getPage(i);
         const textContent = await page.getTextContent();
-        const pageText = textContent.items.map((item: any) => item.str).join(' ');
-        fullText += pageText + ' ';
+        fullText += textContent.items.map((item: any) => item.str).join(' ') + ' ';
+        // Help pdf.js release the page buffers on memory-pressure platforms
+        try { page.cleanup(); } catch { /* ignore */ }
       }
+
       const chunks = fullText.match(/[^.!?]+[.!?]+|\s*[^.!?]+$/g) || [fullText];
       const validChunks = chunks.map(c => c.trim()).filter(c => c.length > 0);
-      const thumbnail = await generateThumbnail(pdf);
+      fullText = ''; // drop reference to the concatenated string
+
+      // Destroy the pdf.js document now that we've extracted everything.
+      try { await pdf.destroy(); } catch { /* ignore */ }
+      pdf = null;
 
       const id = `doc-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
       const doc: Document = {
@@ -365,19 +512,25 @@ export default function App() {
       setView('reader');
 
       if (validChunks.length > 0) {
-        // Start playback after the view switch has committed
+        // Defer voice load + playback so the view transition commits first.
+        // ensureVoiceReady() will pay the ~63 MB cost AFTER the PDF has
+        // been torn down, not while both sit in memory.
         setTimeout(() => {
           const genId = Date.now();
           activeGenerationId.current = genId;
           isPlayingRef.current = true;
           setIsPlaying(true);
-          playSentence(id, validChunks, 0, genId);
+          ensureVoiceReady().then(() => {
+            if (activeGenerationId.current !== genId) return;
+            playSentence(id, validChunks, 0, genId);
+          });
         }, 60);
       }
     } catch (e) {
       console.error('PDF processing error', e);
       alert('Failed to process file.');
     } finally {
+      if (pdf) { try { await pdf.destroy(); } catch { /* ignore */ } }
       setUploadBusy(false);
     }
   };
@@ -385,6 +538,10 @@ export default function App() {
   const handleFileInput = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const f = e.target.files?.[0];
     e.target.value = '';
+    // File-picker selection is still a user gesture on iOS — use it to
+    // unlock audio so the auto-play-after-upload path works without a
+    // second tap. Idempotent on repeat uploads.
+    if (f) getPlayer().unlock();
     if (f) await processFile(f);
   };
 
@@ -392,7 +549,10 @@ export default function App() {
     e.preventDefault();
     setDropActive(false);
     const file = e.dataTransfer.files?.[0];
-    if (file && file.type === 'application/pdf') processFile(file);
+    if (file && file.type === 'application/pdf') {
+      getPlayer().unlock();
+      processFile(file);
+    }
   };
 
   const openDoc = (docId: string) => {
@@ -427,14 +587,15 @@ export default function App() {
   const handleDeleteModel = async () => {
     haltPlayback();
     await deleteModelFromStorage();
-    audioCacheRef.current.forEach((url) => { if (url) URL.revokeObjectURL(url); });
+    // Cache entries are Blobs (we moved off object URLs when Web Audio
+    // replaced HTMLAudioElement). GC reclaims them once the map clears.
     audioCacheRef.current.clear();
+    decodedCacheRef.current.clear();
     TTSEngine.getInstance().reset();
     setModelStatus('idle');
     setModelProgress(null);
     setModelError(null);
-    // Re-load the current voice (will trigger a download)
-    loadVoice(settings.voice);
+    // Don't auto-re-download — the next play() will fetch on demand.
   };
 
   const triggerUpload = () => fileInputRef.current?.click();
@@ -540,6 +701,12 @@ export default function App() {
               onDragOver={e => { e.preventDefault(); setDropActive(true); }}
               onDragLeave={() => setDropActive(false)}
               onDrop={onDrop}
+              install={install}
+              installDismissed={installDismissed}
+              onDismissInstall={() => {
+                setInstallDismissed(true);
+                try { localStorage.setItem('aa-install-dismissed', '1'); } catch {}
+              }}
             />
           )}
           {view === 'library' && (
@@ -614,6 +781,87 @@ export default function App() {
 /* ==================================================================== */
 /* Model Status Banner                                                   */
 /* ==================================================================== */
+/* --------------------------------------------------------------------- */
+/* InstallPromptCard                                                      */
+/*                                                                         */
+/* Nudges users on mobile to install the app. See src/install.ts for why  */
+/* installed PWAs behave better for audio playback (lock-screen support,  */
+/* background audio, no tab-mode memory reclamation).                     */
+/* --------------------------------------------------------------------- */
+const InstallPromptCard: React.FC<{
+  install: InstallState | null;
+  dismissed: boolean;
+  onDismiss: () => void;
+}> = ({ install, dismissed, onDismiss }) => {
+  const [installing, setInstalling] = useState(false);
+  if (!install) return null;
+  if (install.isStandalone) return null;            // already installed
+  if (!install.isMobile) return null;               // desktop — low payoff
+  if (dismissed && !install.nativePromptAvailable) return null;
+
+  const isIOS = install.platform === 'ios';
+
+  const handleInstall = async () => {
+    if (!install.nativePromptAvailable) return;
+    setInstalling(true);
+    try { await install.triggerInstall(); } finally { setInstalling(false); }
+  };
+
+  return (
+    <div className="rounded-2xl p-5 md:p-6 bg-primary-container/70 border border-primary/20 relative">
+      <button
+        onClick={onDismiss}
+        aria-label="Dismiss install prompt"
+        className="absolute top-3 right-3 w-8 h-8 rounded-full flex items-center justify-center text-on-surface-variant hover:bg-surface-container-lowest/60 transition-colors"
+      >
+        <Icon name="close" className="text-[18px]" />
+      </button>
+      <div className="flex items-start gap-3 pr-8">
+        <div className="w-10 h-10 rounded-2xl bg-primary/20 text-primary flex items-center justify-center shrink-0">
+          <Icon name="install_mobile" className="text-[22px]" />
+        </div>
+        <div className="flex-1 min-w-0">
+          <h3 className="text-base md:text-lg font-headline font-semibold">
+            Install for the best audio
+          </h3>
+          <p className="text-sm text-on-surface-variant mt-1 leading-relaxed">
+            {isIOS
+              ? 'Installed as a Home Screen app, audio keeps playing when your screen locks and lock-screen controls appear. Tap Share, then choose “Add to Home Screen.”'
+              : 'Installed, the app gets lock-screen media controls and keeps playing audio in the background. Much better than a browser tab for audiobook-style listening.'}
+          </p>
+          {isIOS ? (
+            <div className="mt-3 flex items-center gap-2 text-xs font-label text-on-surface-variant">
+              <span className="px-2 py-1 rounded-full bg-surface-container-lowest/70 flex items-center gap-1.5">
+                <Icon name="ios_share" className="text-[14px]" />
+                Share
+              </span>
+              <Icon name="arrow_forward" className="text-[14px]" />
+              <span className="px-2 py-1 rounded-full bg-surface-container-lowest/70">
+                Add to Home Screen
+              </span>
+            </div>
+          ) : install.nativePromptAvailable ? (
+            <button
+              onClick={handleInstall}
+              disabled={installing}
+              className="mt-3 px-4 py-2 bg-primary text-on-primary rounded-full font-label text-sm font-semibold flex items-center gap-2 hover:scale-[.98] transition-transform disabled:opacity-60"
+            >
+              <Icon name="download" className="text-[18px]" />
+              {installing ? 'Installing…' : 'Install App'}
+            </button>
+          ) : (
+            // Android but Chrome hasn't fired beforeinstallprompt yet — give
+            // the user a hint they can still install via the menu.
+            <p className="mt-2 text-xs text-on-surface-variant">
+              In Chrome's menu (⋮), choose <b>Add to Home screen</b>.
+            </p>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+};
+
 const ModelStatusBanner: React.FC<{
   status: ModelStatus;
   progress: TtsProgressEvent | null;
@@ -816,6 +1064,9 @@ const DashboardView: React.FC<{
   onDragOver: (e: React.DragEvent) => void;
   onDragLeave: () => void;
   onDrop: (e: React.DragEvent) => void;
+  install: InstallState | null;
+  installDismissed: boolean;
+  onDismissInstall: () => void;
 }> = ({
   documents,
   totalListenedMin,
@@ -830,6 +1081,9 @@ const DashboardView: React.FC<{
   onDragOver,
   onDragLeave,
   onDrop,
+  install,
+  installDismissed,
+  onDismissInstall,
 }) => {
   const weeklyGoalH = 20;
   const listenedH = Math.min(weeklyGoalH, totalListenedMin / 60);
@@ -845,6 +1099,13 @@ const DashboardView: React.FC<{
             Your library has grown. You have {documents.length} document{documents.length === 1 ? '' : 's'} waiting to be synthesized into audio.
           </p>
         </div>
+
+        <InstallPromptCard
+          install={install}
+          dismissed={installDismissed}
+          onDismiss={onDismissInstall}
+        />
+
 
         {/* Dropzone */}
         <div
