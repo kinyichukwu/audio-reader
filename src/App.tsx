@@ -11,6 +11,12 @@ import {
 } from './tts';
 import { WebAudioPlayer, type PlayHandle } from './player';
 import { watchInstallState, type InstallState } from './install';
+import {
+  exportDocumentAudio,
+  type ExportProgress,
+} from './export';
+import { downloadBlob } from './audio';
+import Landing from './Landing';
 
 /* ------------------------------------------------------------------ */
 /* Types & constants                                                   */
@@ -116,7 +122,7 @@ const estimateMinutes = (totalSentences: number, fromIndex: number, speed: numbe
   return Math.max(1, Math.round(seconds / 60));
 };
 
-const Icon: React.FC<{ name: string; className?: string }> = ({ name, className }) => (
+export const Icon: React.FC<{ name: string; className?: string }> = ({ name, className }) => (
   <span className={`material-symbols-outlined ${className ?? ''}`}>{name}</span>
 );
 
@@ -164,6 +170,14 @@ export default function App() {
   );
   useEffect(() => watchInstallState(setInstall), []);
 
+  // Landing / onboarding gate. The deployed build is heavy (~92 MB of
+  // weights on first use) so new visitors see Landing.tsx first and can
+  // either clone the repo or opt in to the web demo. The dismissal is
+  // sticky so returning visitors land straight in the app.
+  const [landingDismissed, setLandingDismissed] = useState(
+    () => localStorage.getItem('aa-landing-dismissed') === '1'
+  );
+
   const textContainerRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   // Web Audio playback state — replaces the HTMLAudioElement pipeline.
@@ -186,6 +200,14 @@ export default function App() {
   const decodedCacheRef = useRef<Map<string, AudioBuffer>>(new Map());
   const DECODED_CACHE_MAX = 12;
 
+  /* ---------- Full-document download state ---------- */
+  // The primary flow: synthesize the whole PDF to a WAV the user can save
+  // and play in their native audio app. Avoids every mobile-browser audio
+  // pipeline pitfall because playback happens outside our process.
+  const [exporting, setExporting] = useState(false);
+  const [exportProgress, setExportProgress] = useState<ExportProgress | null>(null);
+  const exportCancelRef = useRef(false);
+
   const getPlayer = useCallback(() => {
     if (!playerRef.current) playerRef.current = new WebAudioPlayer();
     return playerRef.current;
@@ -198,11 +220,11 @@ export default function App() {
   const textChunks = activeDoc?.textChunks ?? [];
 
   /* -------- Lazy voice loader --------
-   * Piper is ~63 MB in RAM once initialized. We do NOT load it on mount —
-   * on iOS Safari, the file picker opens the Files app full-screen and
-   * suspends our page. If memory is tight, iOS kills the tab; returning
-   * triggers a fresh navigation (looks like a "refresh" to the user).
-   * By waiting until the first play we keep the tab lean during file pick.
+   * Kokoro weights are ~85 MB on disk and larger resident in RAM once
+   * the model is initialized. We do NOT load it on mount — we defer until
+   * the first user action that needs audio (preview play, or generate
+   * file). On iOS Safari, eagerly loading a large model behind a file
+   * picker can trigger a tab-discard ("refresh") under memory pressure.
    */
   const loadVoice = useCallback((voiceId: string) => {
     const engine = TTSEngine.getInstance();
@@ -237,7 +259,7 @@ export default function App() {
     const ms = navigator.mediaSession;
     ms.metadata = new MediaMetadata({
       title: activeDoc?.name?.replace(/\.pdf$/i, '') ?? 'Auditory Architect',
-      artist: VOICES.find((v) => v.id === settings.voice)?.name ?? 'Piper',
+      artist: VOICES.find((v) => v.id === settings.voice)?.name ?? 'Kokoro',
       album: 'Auditory Architect',
       artwork: activeDoc?.thumbnail
         ? [{ src: activeDoc.thumbnail, sizes: '256x256', type: 'image/jpeg' }]
@@ -600,6 +622,52 @@ export default function App() {
 
   const triggerUpload = () => fileInputRef.current?.click();
 
+  /* -------- Full-document audio export --------
+   * Streams the entire PDF through Kokoro one sentence at a time,
+   * concatenates the PCM, encodes as WAV, and triggers a browser
+   * download. This is the app's primary output — the user then plays
+   * the file in their native OS audio app (Apple Music, Files, etc.)
+   * where audio quality is never compromised by a browser pipeline.
+   */
+  const handleGenerateAudio = async () => {
+    if (!activeDoc || exporting) return;
+    // Halt any preview playback so we're not double-using the engine.
+    haltPlayback();
+    setExporting(true);
+    exportCancelRef.current = false;
+    setExportProgress({ done: 0, total: activeDoc.totalSentences, fraction: 0, audioSeconds: 0 });
+
+    try {
+      // Make sure the Kokoro weights are loaded. First-time: ~85 MB fetch.
+      await ensureVoiceReady();
+      if (exportCancelRef.current) return;
+
+      const result = await exportDocumentAudio({
+        textChunks: activeDoc.textChunks,
+        pdfName: activeDoc.name,
+        voiceId: settings.voice,
+        onProgress: setExportProgress,
+        isCancelled: () => exportCancelRef.current,
+      });
+      downloadBlob(result.blob, result.filename);
+    } catch (err) {
+      console.error('[export] failed', err);
+      alert(
+        err instanceof Error
+          ? `Audio generation failed: ${err.message}`
+          : 'Audio generation failed.'
+      );
+    } finally {
+      setExporting(false);
+      setExportProgress(null);
+      exportCancelRef.current = false;
+    }
+  };
+
+  const handleCancelExport = () => {
+    exportCancelRef.current = true;
+  };
+
   /* -------- derived view props -------- */
   const activeVoice: VoiceOption =
     VOICES.find((v) => v.id === settings.voice) ?? VOICES[0];
@@ -614,6 +682,19 @@ export default function App() {
     : 0;
 
   /* -------- render -------- */
+  // Gate: unless the visitor has explicitly dismissed the landing, show it
+  // and nothing else. See src/Landing.tsx for rationale.
+  if (!landingDismissed) {
+    return (
+      <Landing
+        onLaunch={() => {
+          setLandingDismissed(true);
+          try { localStorage.setItem('aa-landing-dismissed', '1'); } catch {}
+        }}
+      />
+    );
+  }
+
   return (
     <div className="h-full flex bg-surface text-on-surface font-body">
       <input
@@ -745,6 +826,10 @@ export default function App() {
                 if (isPlayingRef.current) playFromIndex(idx);
               }}
               onUpload={triggerUpload}
+              onGenerateAudio={handleGenerateAudio}
+              exporting={exporting}
+              exportProgress={exportProgress}
+              onCancelExport={handleCancelExport}
             />
           )}
           {view === 'settings' && (
@@ -781,6 +866,86 @@ export default function App() {
 /* ==================================================================== */
 /* Model Status Banner                                                   */
 /* ==================================================================== */
+/* --------------------------------------------------------------------- */
+/* ExportAudioCard                                                        */
+/*                                                                         */
+/* The headline action of the app: take the loaded PDF and render it to   */
+/* a single WAV that the user can save to disk and play anywhere. Renders */
+/* either an idle CTA or a live progress panel, depending on state.        */
+/* --------------------------------------------------------------------- */
+const ExportAudioCard: React.FC<{
+  exporting: boolean;
+  exportProgress: ExportProgress | null;
+  onGenerate: () => void;
+  onCancel: () => void;
+  totalSentences: number;
+}> = ({ exporting, exportProgress, onGenerate, onCancel, totalSentences }) => {
+  // When actively rendering, show progress + cancel.
+  if (exporting) {
+    const pct = Math.round((exportProgress?.fraction ?? 0) * 100);
+    const done = exportProgress?.done ?? 0;
+    const total = exportProgress?.total ?? totalSentences;
+    const audioSec = Math.round(exportProgress?.audioSeconds ?? 0);
+    const mins = Math.floor(audioSec / 60);
+    const secs = audioSec % 60;
+    return (
+      <div className="rounded-2xl p-5 bg-surface-container-lowest shadow-ambient">
+        <div className="flex items-center gap-2">
+          <Icon name="graphic_eq" className="text-[18px] text-secondary" />
+          <span className="font-label text-xs font-semibold tracking-wide uppercase">
+            Rendering audio…
+          </span>
+        </div>
+        <div className="mt-3 text-[11px] font-label text-on-surface-variant flex justify-between">
+          <span>{done} / {total} sentences</span>
+          <span>{mins}:{secs.toString().padStart(2, '0')} audio</span>
+        </div>
+        <div className="mt-2 h-1.5 bg-surface-container-highest rounded-full overflow-hidden">
+          <div
+            className="h-full bg-secondary rounded-full transition-all"
+            style={{ width: `${pct}%` }}
+          />
+        </div>
+        {exportProgress?.currentText && (
+          <p className="mt-3 text-[11px] text-on-surface-variant italic line-clamp-2">
+            "{exportProgress.currentText}"
+          </p>
+        )}
+        <button
+          onClick={onCancel}
+          className="mt-4 w-full py-2 rounded-full bg-surface-container-low text-on-surface font-label text-xs font-semibold hover:bg-surface-container-high transition-colors"
+        >
+          Cancel
+        </button>
+      </div>
+    );
+  }
+
+  // Idle CTA.
+  return (
+    <div className="rounded-2xl p-5 bg-primary-container/70 border border-primary/20">
+      <div className="flex items-center gap-2">
+        <Icon name="download" className="text-[18px] text-primary" />
+        <span className="font-label text-xs font-semibold tracking-wide uppercase">
+          Take it offline
+        </span>
+      </div>
+      <p className="text-xs text-on-surface-variant mt-2 leading-relaxed">
+        Generate a WAV audio file of this document and save it locally.
+        Play it in your phone's music app, AirPods, or any device — no
+        browser needed, no streaming quirks.
+      </p>
+      <button
+        onClick={onGenerate}
+        className="mt-4 w-full py-2.5 rounded-full bg-primary text-on-primary font-label text-sm font-semibold flex items-center justify-center gap-2 hover:scale-[.98] transition-transform"
+      >
+        <Icon name="download" className="text-[18px]" />
+        Generate Audio File
+      </button>
+    </div>
+  );
+};
+
 /* --------------------------------------------------------------------- */
 /* InstallPromptCard                                                      */
 /*                                                                         */
@@ -1474,6 +1639,10 @@ const ReaderView: React.FC<{
   onVoiceChange: (v: string) => void;
   onSliderChange: (idx: number) => void;
   onUpload: () => void;
+  onGenerateAudio: () => void;
+  exporting: boolean;
+  exportProgress: ExportProgress | null;
+  onCancelExport: () => void;
 }> = ({
   activeDoc,
   textChunks,
@@ -1494,6 +1663,10 @@ const ReaderView: React.FC<{
   onVoiceChange,
   onSliderChange,
   onUpload,
+  onGenerateAudio,
+  exporting,
+  exportProgress,
+  onCancelExport,
 }) => {
   if (!activeDoc) {
     return (
@@ -1526,6 +1699,20 @@ const ReaderView: React.FC<{
           <h1 className="font-headline text-xl md:text-3xl font-bold mt-2">
             {activeDoc.name.replace(/\.pdf$/i, '')}
           </h1>
+
+          {/* Primary CTA — surfaced above the reading text so every user
+              (mobile, tablet, desktop) sees the "generate full audio file"
+              path, which is the app's headline output. Duplicated in the
+              desktop sidebar for wide-screen convenience. */}
+          <div className="mt-6 lg:hidden">
+            <ExportAudioCard
+              exporting={exporting}
+              exportProgress={exportProgress}
+              onGenerate={onGenerateAudio}
+              onCancel={onCancelExport}
+              totalSentences={activeDoc.totalSentences}
+            />
+          </div>
 
           <div
             ref={textContainerRef}
@@ -1636,6 +1823,17 @@ const ReaderView: React.FC<{
               </button>
             </div>
           </div>
+
+          {/* Primary call-to-action: render the whole PDF to a WAV file.
+              Phrased as "take it offline" so users understand why the
+              download path is better than in-browser listening. */}
+          <ExportAudioCard
+            exporting={exporting}
+            exportProgress={exportProgress}
+            onGenerate={onGenerateAudio}
+            onCancel={onCancelExport}
+            totalSentences={activeDoc.totalSentences}
+          />
 
           <div className="bg-surface-container-low rounded-2xl p-5">
             <div className="flex items-center gap-2">
@@ -1971,7 +2169,7 @@ const SettingsView: React.FC<{
         <div className="col-span-12 md:col-span-4">
           <h3 className="font-headline font-semibold">Voice Model</h3>
           <p className="text-sm text-on-surface-variant mt-2 font-label">
-            Piper neural voice (~20 MB) runs entirely on-device via WebAssembly. Models are cached in the browser's private file system — they survive cache clears and work offline.
+            Kokoro-82M neural voice (~85 MB) runs entirely on-device via WebAssembly/WebGPU. Weights are cached in IndexedDB — the first load is a one-time download; subsequent loads are instant and offline.
           </p>
         </div>
         <div className="col-span-12 md:col-span-8 bg-surface-container-low rounded-2xl p-6 space-y-4">
@@ -1994,7 +2192,7 @@ const SettingsView: React.FC<{
             </div>
             <div className="min-w-0">
               <div className="font-semibold font-label text-sm">
-                Piper · {VOICES.find(v => v.id === settings.voice)?.name ?? 'Voice'} (low)
+                Kokoro · {VOICES.find(v => v.id === settings.voice)?.name ?? 'Voice'}
               </div>
               <div className={`text-xs font-label mt-0.5 ${statusColor[modelStatus]}`}>
                 {statusLabel[modelStatus]}

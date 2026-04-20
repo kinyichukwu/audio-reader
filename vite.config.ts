@@ -33,6 +33,11 @@ export default defineConfig({
         // Cache the app shell (JS/CSS/HTML) so it loads offline.
         globPatterns: ['**/*.{js,css,html,svg,woff2}'],
         navigateFallback: 'index.html',
+        // transformers.js + ORT pushes our main bundle above Workbox's
+        // 2 MiB default. Raise to 12 MiB so the app-shell precache still
+        // includes the JS bundle for offline use. WASM files are served
+        // via runtimeCaching on first use rather than precached.
+        maximumFileSizeToCacheInBytes: 12 * 1024 * 1024,
         runtimeCaching: [
           {
             // Google Fonts — cache on first use so the UI looks right offline
