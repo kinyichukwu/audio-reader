@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import * as pdfjsLib from 'pdfjs-dist';
+import { TTSEngine, type ModelStatus, type ProgressEvent as TtsProgressEvent } from './tts';
 
 /* ------------------------------------------------------------------ */
 /* WAV helper — wrap Float32 PCM so <audio> can play it (preservesPitch) */
@@ -153,6 +154,11 @@ export default function App() {
     return raw ? parseInt(raw, 10) || 0 : 0;
   });
 
+  // Model state
+  const [modelStatus, setModelStatus] = useState<ModelStatus>('idle');
+  const [modelProgress, setModelProgress] = useState<TtsProgressEvent | null>(null);
+  const [modelError, setModelError] = useState<string | null>(null);
+
   // Playback state
   const [currentIndex, setCurrentIndex] = useState(0);
   const [isPlaying, setIsPlaying] = useState(false);
@@ -177,6 +183,29 @@ export default function App() {
     [documents, activeDocId]
   );
   const textChunks = activeDoc?.textChunks ?? [];
+
+  /* -------- TTS Engine init (runs once on mount) -------- */
+  useEffect(() => {
+    const engine = TTSEngine.getInstance();
+    // If already ready (e.g. StrictMode double-mount), skip
+    if (engine.getStatus() === 'ready') {
+      setModelStatus('ready');
+      return;
+    }
+    engine
+      .init(
+        (p: TtsProgressEvent) => setModelProgress(p),
+        (s: ModelStatus) => {
+          setModelStatus(s);
+          if (s === 'ready') setModelProgress(null);
+        }
+      )
+      .catch((err: Error) => {
+        setModelError(err.message);
+        setModelStatus('error');
+      });
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   /* -------- persistence & live rate sync -------- */
   useEffect(() => {
@@ -215,15 +244,9 @@ export default function App() {
 
   const fetchAudioUrl = async (text: string): Promise<string | null> => {
     try {
-      const response = await fetch('/api/generate', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ text, voice: voiceRef.current }),
-      });
-      if (!response.ok) return null;
-      const sampleRate = parseInt(response.headers.get('X-Sample-Rate') || '24000', 10);
-      const arrayBuffer = await response.arrayBuffer();
-      return URL.createObjectURL(float32ToWavBlob(new Float32Array(arrayBuffer), sampleRate));
+      const engine = TTSEngine.getInstance();
+      const { audio, sampleRate } = await engine.generate(text, voiceRef.current);
+      return URL.createObjectURL(float32ToWavBlob(new Float32Array(audio), sampleRate));
     } catch {
       return null;
     }
@@ -309,6 +332,21 @@ export default function App() {
 
   const togglePlayPause = () => {
     if (!activeDoc) return;
+    // If model is still initializing, do nothing (UI shows loading state)
+    if (modelStatus === 'initializing') return;
+    // If model errored, retry init then play
+    if (modelStatus === 'error') {
+      setModelError(null);
+      const engine = TTSEngine.getInstance();
+      engine
+        .init(
+          (p) => setModelProgress(p),
+          (s) => { setModelStatus(s); if (s === 'ready') setModelProgress(null); }
+        )
+        .then(() => playFromIndex(currentIndex))
+        .catch((err) => { setModelError(err.message); setModelStatus('error'); });
+      return;
+    }
     if (isPlayingRef.current) haltPlayback();
     else playFromIndex(currentIndex);
   };
@@ -472,6 +510,23 @@ export default function App() {
           uploadBusy={uploadBusy}
         />
 
+        {/* Model status banner ---------------------------------------- */}
+        <ModelStatusBanner
+          status={modelStatus}
+          progress={modelProgress}
+          error={modelError}
+          onRetry={() => {
+            setModelError(null);
+            const engine = TTSEngine.getInstance();
+            engine
+              .init(
+                (p) => setModelProgress(p),
+                (s) => { setModelStatus(s); if (s === 'ready') setModelProgress(null); }
+              )
+              .catch((err) => { setModelError(err.message); setModelStatus('error'); });
+          }}
+        />
+
         {/* Extra bottom pad when the mini-player is floating above the nav */}
         <div className={`flex-1 overflow-auto pb-nav ${isPlaying && activeDoc && view !== 'reader' ? 'pb-[152px] md:pb-[96px]' : ''}`}>
           {view === 'dashboard' && (
@@ -557,6 +612,75 @@ export default function App() {
     </div>
   );
 }
+
+/* ==================================================================== */
+/* Model Status Banner                                                   */
+/* ==================================================================== */
+const ModelStatusBanner: React.FC<{
+  status: ModelStatus;
+  progress: TtsProgressEvent | null;
+  error: string | null;
+  onRetry: () => void;
+}> = ({ status, progress, error, onRetry }) => {
+  if (status === 'ready' || status === 'idle') return null;
+
+  const pct = progress ? Math.round(progress.fraction * 100) : 0;
+  const isLoading = status === 'initializing';
+
+  return (
+    <div
+      className={`mx-4 mt-2 mb-1 md:mx-8 rounded-2xl px-4 py-3 flex items-center gap-3 text-sm font-label transition-all ${
+        isLoading
+          ? 'bg-secondary-container text-on-secondary-container'
+          : 'bg-error-container text-on-error-container'
+      }`}
+      role="status"
+      aria-live="polite"
+    >
+      {isLoading ? (
+        <>
+          <span className="material-symbols-outlined text-[18px] animate-spin" style={{ animationDuration: '1.4s' }}>
+            progress_activity
+          </span>
+          <div className="flex-1 min-w-0">
+            <div className="font-medium leading-snug">
+              {pct === 0 ? 'Loading AI voice model…' : `Downloading model — ${pct}%`}
+            </div>
+            {progress && progress.file && (
+              <div className="text-xs opacity-70 truncate mt-0.5">{progress.file}</div>
+            )}
+            {/* Progress bar */}
+            {pct > 0 && (
+              <div className="mt-1.5 h-1 rounded-full bg-black/10 overflow-hidden">
+                <div
+                  className="h-full rounded-full bg-secondary transition-all duration-300"
+                  style={{ width: `${pct}%` }}
+                />
+              </div>
+            )}
+          </div>
+          <div className="text-xs font-semibold shrink-0 opacity-70">
+            {pct > 0 ? `${pct}%` : '…'}
+          </div>
+        </>
+      ) : (
+        <>
+          <span className="material-symbols-outlined text-[18px]">error_outline</span>
+          <div className="flex-1 min-w-0">
+            <div className="font-medium">Voice model failed to load</div>
+            {error && <div className="text-xs opacity-70 truncate mt-0.5">{error}</div>}
+          </div>
+          <button
+            onClick={onRetry}
+            className="shrink-0 px-3 py-1.5 rounded-full bg-secondary text-on-secondary text-xs font-semibold hover:opacity-90 active:scale-95 transition"
+          >
+            Retry
+          </button>
+        </>
+      )}
+    </div>
+  );
+};
 
 /* ==================================================================== */
 /* Bottom Nav (mobile)                                                   */

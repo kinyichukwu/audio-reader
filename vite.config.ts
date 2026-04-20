@@ -30,9 +30,10 @@ export default defineConfig({
         categories: ['books', 'education', 'productivity'],
       },
       workbox: {
-        // Cache the app shell (JS/CSS/HTML) so it loads offline
+        // Cache the app shell (JS/CSS/HTML) so it loads offline.
+        // The TTS worker bundle is ~2.2 MB — raise the limit to cover it.
+        maximumFileSizeToCacheInBytes: 4 * 1024 * 1024,
         globPatterns: ['**/*.{js,css,html,svg,woff2}'],
-        // Don't cache the model weights or API calls — they're handled locally
         navigateFallback: 'index.html',
         runtimeCaching: [
           {
@@ -66,11 +67,10 @@ export default defineConfig({
     }),
   ],
   server: {
-    proxy: {
-      '/api': {
-        target: 'http://localhost:3001',
-        changeOrigin: true,
-      },
+    // Cross-Origin Isolation required for WebGPU / SharedArrayBuffer
+    headers: {
+      'Cross-Origin-Opener-Policy': 'same-origin',
+      'Cross-Origin-Embedder-Policy': 'require-corp',
     },
   },
 })
