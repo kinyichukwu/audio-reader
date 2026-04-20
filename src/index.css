@@ -1,0 +1,119 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  color-scheme: light;
+  /* Consumed by mobile bottom-nav + floating docks. */
+  --bottom-nav-h: 68px;
+  --safe-bottom: env(safe-area-inset-bottom, 0px);
+  --safe-top: env(safe-area-inset-top, 0px);
+}
+
+html, body, #root {
+  height: 100%;
+}
+
+/* Disable text-size inflation + tap highlight on iOS */
+html {
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
+}
+button, a { -webkit-tap-highlight-color: transparent; }
+
+/* Utility helpers */
+.pb-nav {
+  padding-bottom: calc(var(--bottom-nav-h) + var(--safe-bottom));
+}
+@media (min-width: 768px) {
+  .pb-nav { padding-bottom: 0; }
+}
+.safe-bottom { padding-bottom: var(--safe-bottom); }
+.safe-top    { padding-top: var(--safe-top); }
+
+body {
+  background-color: theme('colors.surface');
+  color: theme('colors.on-surface');
+  font-family: 'Work Sans', sans-serif;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+.font-headline { font-family: 'Manrope', sans-serif; }
+.font-body     { font-family: 'Work Sans', sans-serif; }
+.font-label    { font-family: 'Inter', sans-serif; }
+
+.material-symbols-outlined {
+  font-family: 'Material Symbols Outlined';
+  font-weight: normal;
+  font-style: normal;
+  line-height: 1;
+  letter-spacing: normal;
+  text-transform: none;
+  display: inline-block;
+  white-space: nowrap;
+  word-wrap: normal;
+  direction: ltr;
+  font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 24;
+  user-select: none;
+}
+
+/* Active-sentence highlight — warm amber per DESIGN.md §5 "Active Highlight" */
+.active-text {
+  background-color: rgba(248, 160, 16, 0.28);
+  color: theme('colors.on-surface');
+  border-radius: 0.25rem;
+  padding: 0 0.15rem;
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
+  transition: background-color 220ms ease;
+}
+
+/* Glassmorphism for the floating Audio Curator dock (DESIGN.md §2) */
+.glass-dock {
+  background: rgba(244, 243, 250, 0.78);
+  backdrop-filter: blur(18px) saturate(140%);
+  -webkit-backdrop-filter: blur(18px) saturate(140%);
+  box-shadow: 0 16px 48px -8px rgba(48, 50, 59, 0.08);
+}
+
+/* Scrubber — thick track, no thin lines */
+input[type="range"].scrubber {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 8px;
+  background: theme('colors.surface-container-highest');
+  border-radius: 9999px;
+  outline: none;
+}
+input[type="range"].scrubber::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 16px;
+  height: 16px;
+  border-radius: 9999px;
+  background: theme('colors.surface-container-lowest');
+  box-shadow: 0 4px 12px -2px rgba(48, 50, 59, 0.25);
+  cursor: pointer;
+  border: 2px solid theme('colors.secondary');
+}
+input[type="range"].scrubber::-moz-range-thumb {
+  width: 16px;
+  height: 16px;
+  border-radius: 9999px;
+  background: theme('colors.surface-container-lowest');
+  box-shadow: 0 4px 12px -2px rgba(48, 50, 59, 0.25);
+  cursor: pointer;
+  border: 2px solid theme('colors.secondary');
+}
+
+/* Quiet scrollbars — whisper minimalism */
+::-webkit-scrollbar { width: 8px; height: 8px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb {
+  background: theme('colors.surface-container-highest');
+  border-radius: 9999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: theme('colors.outline-variant');
+}

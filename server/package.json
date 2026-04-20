@@ -1,0 +1,15 @@
+{
+  "name": "audio-reader-server",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node index.js"
+  },
+  "dependencies": {
+    "@huggingface/transformers": "^3.8.1",
+    "cors": "^2.8.6",
+    "express": "^4.22.1",
+    "kokoro-js": "^1.2.1"
+  }
+}
