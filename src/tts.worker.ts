@@ -1,3 +1,4 @@
+/// <reference lib="webworker" />
 /**
  * TTS Web Worker
  * Loads Kokoro-82M ONNX in the browser using kokoro-js.
@@ -15,9 +16,11 @@
  * Messages OUT (worker → main)
  *   { type: 'progress', loaded: number, total: number, file: string }
  *   { type: 'ready' }
- *   { type: 'result',   id: string, audio: ArrayBuffer, sampleRate: number }
+ *   { type: 'result',   id: string, wav: ArrayBuffer }
  *   { type: 'error',    id?: string, message: string }
  */
+
+declare const self: DedicatedWorkerGlobalScope;
 
 import { KokoroTTS } from 'kokoro-js';
 
@@ -138,9 +141,9 @@ self.onmessage = async (event: MessageEvent) => {
   /* ---- init ---- */
   if (msg.type === 'init') {
     const usingOPFS = installOPFSCache();
-    // fp16 on WebGPU gives noticeably better audio than q8 at a small size cost.
-    // q8 stays on WASM where fp16 is too slow.
-    const dtype = msg.device === 'webgpu' ? 'fp16' : 'q8';
+    // fp32 on WebGPU is required to prevent audio distortion that occurs with fp16.
+    // q8 stays on WASM where fp32 is too slow.
+    const dtype = msg.device === 'webgpu' ? 'fp32' : 'q8';
     console.log(`[tts.worker] Device: ${msg.device} · dtype: ${dtype} · storage: ${usingOPFS ? 'OPFS' : 'Cache API'}`);
 
     try {
@@ -179,25 +182,64 @@ self.onmessage = async (event: MessageEvent) => {
     }
     if (cancelledIds.has(msg.id)) { cancelledIds.delete(msg.id); return; }
     try {
-      const result = await tts.generate(msg.text, { voice: msg.voice as any });
+      const result: any = await tts.generate(msg.text, { voice: msg.voice as any });
       if (cancelledIds.has(msg.id)) { cancelledIds.delete(msg.id); return; }
 
-      // result.audio is a Float32Array — it is a VIEW on a larger buffer
-      // (kokoro-js uses pooled allocations). We must copy just the real samples,
-      // otherwise the main thread reads garbage bytes past the valid range
-      // and the audio sounds distorted / noisy.
-      const src = result.audio as Float32Array;
-      const clean = new Float32Array(src.length);
-      clean.set(src);
-      const audioBuffer = clean.buffer as ArrayBuffer;
+      // Use transformers.js's built-in WAV encoder (RawAudio.toBlob).
+      // It handles sample-rate, float-to-int16 clamping, and byte order
+      // correctly for the ONNX model's output — something manual encoding
+      // can subtly get wrong and produce distorted audio.
+      let wav: ArrayBuffer;
+      if (typeof result.toBlob === 'function') {
+        wav = await result.toBlob().arrayBuffer();
+      } else if (typeof result.toWav === 'function') {
+        // Older API surface: toWav() returns an ArrayBuffer directly
+        const out = result.toWav();
+        wav = out instanceof ArrayBuffer ? out : await (out as Blob).arrayBuffer();
+      } else {
+        // Last-resort manual encoder — preserved only as a fallback
+        const src = result.audio as Float32Array;
+        const sr: number = result.sampling_rate ?? 24000;
+        wav = encodeWavFromFloat32(src, sr);
+      }
 
-      const sampleRate: number = (result as any).sampling_rate ?? 24000;
       self.postMessage(
-        { type: 'result', id: msg.id, audio: audioBuffer, sampleRate },
-        { transfer: [audioBuffer] }
+        { type: 'result', id: msg.id, wav },
+        [wav]
       );
     } catch (err) {
       self.postMessage({ type: 'error', id: msg.id, message: String(err) });
     }
   }
 };
+
+/** Fallback WAV encoder — only used if transformers.js's own encoder isn't available. */
+function encodeWavFromFloat32(float32: Float32Array, sampleRate: number): ArrayBuffer {
+  // Copy only the real samples — Float32Array may be a view on a pooled buffer
+  const n = float32.length;
+  const buffer = new ArrayBuffer(44 + n * 2);
+  const view = new DataView(buffer);
+  const writeStr = (o: number, s: string) => {
+    for (let i = 0; i < s.length; i++) view.setUint8(o + i, s.charCodeAt(i));
+  };
+  writeStr(0, 'RIFF');
+  view.setUint32(4, 36 + n * 2, true);
+  writeStr(8, 'WAVE');
+  writeStr(12, 'fmt ');
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);        // PCM
+  view.setUint16(22, 1, true);        // mono
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  writeStr(36, 'data');
+  view.setUint32(40, n * 2, true);
+  let o = 44;
+  for (let i = 0; i < n; i++) {
+    const s = Math.max(-1, Math.min(1, float32[i]));
+    view.setInt16(o, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+    o += 2;
+  }
+  return buffer;
+}

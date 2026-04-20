@@ -18,7 +18,7 @@ export interface ProgressEvent {
   fraction: number;
 }
 
-type PendingResolve = (value: { audio: ArrayBuffer; sampleRate: number }) => void;
+type PendingResolve = (value: { wav: ArrayBuffer }) => void;
 type PendingReject  = (reason: Error) => void;
 
 /** Delete all model files from OPFS (and fall back to clearing Cache API). */
@@ -145,9 +145,9 @@ export class TTSEngine {
 
   /**
    * Generate audio for a sentence.
-   * Returns an ArrayBuffer of Float32 PCM and the sample rate.
+   * Returns an ArrayBuffer containing a complete WAV file (headers + PCM).
    */
-  async generate(text: string, voice: string): Promise<{ audio: ArrayBuffer; sampleRate: number }> {
+  async generate(text: string, voice: string): Promise<{ wav: ArrayBuffer }> {
     if (this.status !== 'ready' || !this.worker) {
       throw new Error('TTS engine is not ready.');
     }
@@ -205,7 +205,7 @@ export class TTSEngine {
         const entry = this.pending.get(data.id);
         if (entry) {
           this.pending.delete(data.id);
-          entry.resolve({ audio: data.audio, sampleRate: data.sampleRate });
+          entry.resolve({ wav: data.wav });
         }
         break;
       }
