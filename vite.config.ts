@@ -13,7 +13,7 @@ export default defineConfig({
       manifest: {
         name: 'Auditory Architect',
         short_name: 'Auditory',
-        description: 'Local PDF-to-audio reader powered by Kokoro AI — no cloud, no accounts.',
+        description: 'Local PDF-to-audio reader using your device\'s built-in voices — no cloud, no accounts.',
         start_url: '/',
         display: 'standalone',
         orientation: 'portrait',
@@ -31,8 +31,6 @@ export default defineConfig({
       },
       workbox: {
         // Cache the app shell (JS/CSS/HTML) so it loads offline.
-        // The TTS worker bundle is ~2.2 MB — raise the limit to cover it.
-        maximumFileSizeToCacheInBytes: 4 * 1024 * 1024,
         globPatterns: ['**/*.{js,css,html,svg,woff2}'],
         navigateFallback: 'index.html',
         runtimeCaching: [
@@ -43,17 +41,6 @@ export default defineConfig({
             options: {
               cacheName: 'google-fonts',
               expiration: { maxEntries: 20, maxAgeSeconds: 60 * 60 * 24 * 365 },
-              cacheableResponse: { statuses: [0, 200] },
-            },
-          },
-          {
-            // HuggingFace model files — NetworkFirst so updates are picked up,
-            // but the cached copy works if the user is offline after first load.
-            urlPattern: /^https:\/\/huggingface\.co\/.*/i,
-            handler: 'NetworkFirst',
-            options: {
-              cacheName: 'hf-models',
-              expiration: { maxEntries: 10, maxAgeSeconds: 60 * 60 * 24 * 30 },
               cacheableResponse: { statuses: [0, 200] },
             },
           },

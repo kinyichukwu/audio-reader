@@ -11,8 +11,6 @@
     "serve": "npm run build && vite preview --host"
   },
   "dependencies": {
-    "@huggingface/transformers": "^3.0.0",
-    "kokoro-js": "^1.1.0",
     "lucide-react": "^0.475.0",
     "pdfjs-dist": "^4.0.379",
     "react": "^18.3.1",
