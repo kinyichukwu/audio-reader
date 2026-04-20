@@ -13,7 +13,7 @@ export default defineConfig({
       manifest: {
         name: 'Auditory Architect',
         short_name: 'Auditory',
-        description: 'Local PDF-to-audio reader using your device\'s built-in voices — no cloud, no accounts.',
+        description: 'Local PDF-to-audio reader powered by Piper neural voices — no cloud, no accounts.',
         start_url: '/',
         display: 'standalone',
         orientation: 'portrait',

@@ -1,130 +1,201 @@
 /**
- * TTSEngine — thin wrapper around the browser's built-in SpeechSynthesis API.
+ * TTSEngine — thin wrapper around @mintplex-labs/piper-tts-web.
  *
- * No model download, no worker, no WebGPU/WASM — uses whatever voices the
- * operating system provides (iOS Siri, macOS Premium, Android Google TTS,
- * Windows Natural voices, etc.).
- *
- * Usage:
- *   const engine = TTSEngine.getInstance();
- *   await engine.ready();                      // waits for voice list
- *   engine.getVoices();                        // list available voices
- *   engine.speak(text, { voiceURI, rate, pitch, onEnd, onError });
- *   engine.cancel();
+ * Piper is a VITS-based TTS engine designed for realtime CPU inference.
+ * "Low"-quality models are ~20 MB each and cached automatically in OPFS
+ * (survives cache clears). Generation runs in an internal Web Worker
+ * via onnxruntime-web WASM — no WebGPU dependency, works on all phones.
  */
-export interface VoiceInfo {
-  /** Unique identifier — SpeechSynthesisVoice.voiceURI */
-  id: string;
-  /** Display name (e.g. "Samantha", "Google US English") */
+import {
+  TtsSession,
+  download as pDownload,
+  remove as pRemove,
+  stored as pStored,
+  flush as pFlush,
+  type VoiceId,
+  type Progress,
+} from '@mintplex-labs/piper-tts-web';
+
+export type ModelStatus = 'idle' | 'initializing' | 'ready' | 'error';
+
+export interface ProgressEvent {
+  loaded: number;
+  total: number;
+  file: string;
+  /** 0–1 overall fraction */
+  fraction: number;
+}
+
+/** Curated list of low-quality (~20 MB) English Piper voices. */
+export const PIPER_VOICES: Array<{
+  id: VoiceId;
   name: string;
-  /** BCP-47 language tag (e.g. "en-US") */
-  lang: string;
-  /** True if the voice runs offline on the device */
-  localService: boolean;
-  /** True if the voice name suggests enhanced/premium/neural quality */
-  premium: boolean;
+  description: string;
+  tier?: 'Premium';
+}> = [
+  { id: 'en_US-amy-low',                       name: 'Amy',     description: 'US · Warm female',      tier: 'Premium' },
+  { id: 'en_US-lessac-low',                    name: 'Lessac',  description: 'US · Clear neutral female' },
+  { id: 'en_US-ryan-low',                      name: 'Ryan',    description: 'US · Natural male' },
+  { id: 'en_US-danny-low',                     name: 'Danny',   description: 'US · Deep male' },
+  { id: 'en_US-kathleen-low',                  name: 'Kathleen', description: 'US · Soft female' },
+  { id: 'en_GB-alan-low',                      name: 'Alan',    description: 'UK · British male' },
+  { id: 'en_GB-southern_english_female-low',   name: 'Ivy',     description: 'UK · Southern female' },
+];
+
+export const DEFAULT_VOICE_ID: VoiceId = 'en_US-amy-low';
+
+/**
+ * WASM asset locations.
+ *
+ * onnxruntime-web 1.18.0 on cdnjs (the library's default) is missing the
+ * `ort-wasm-simd-threaded.jsep.mjs` loader module, which makes
+ * `TtsSession.create` fail with "no available backend found". We copy the
+ * files to `public/ort/` at build time (see vite static assets) and point
+ * the runtime at that origin-local path — bonus: no third-party fetch, and
+ * the PWA service worker can precache them for offline use later.
+ *
+ * Piper-phonemize WASM is still served from jsdelivr because the upstream
+ * package isn't on npm and the file is tiny; if we want full offline later,
+ * we can mirror it here too.
+ */
+const WASM_PATHS = {
+  onnxWasm: '/ort/',
+  piperData: 'https://cdn.jsdelivr.net/npm/@diffusionstudio/piper-wasm@1.0.0/build/piper_phonemize.data',
+  piperWasm: 'https://cdn.jsdelivr.net/npm/@diffusionstudio/piper-wasm@1.0.0/build/piper_phonemize.wasm',
+};
+
+/** Returns a known valid voice id — falls back to DEFAULT if the input isn't recognised. */
+export function normalizeVoiceId(voiceId: string | undefined | null): VoiceId {
+  if (!voiceId) return DEFAULT_VOICE_ID;
+  return PIPER_VOICES.some((v) => v.id === voiceId) ? (voiceId as VoiceId) : DEFAULT_VOICE_ID;
 }
 
-export interface SpeakOptions {
-  voiceURI?: string;
-  rate?: number;   // 0.1–10, default 1
-  pitch?: number;  // 0–2,    default 1
-  onEnd?: () => void;
-  onError?: (err: Error) => void;
+/** Clear every cached Piper voice from OPFS. */
+export async function deleteModelFromStorage(): Promise<void> {
+  try { await pFlush(); } catch { /* ignore */ }
 }
-
-const PREMIUM_RE = /premium|enhanced|neural|natural|siri|novelty/i;
 
 export class TTSEngine {
   private static _instance: TTSEngine | null = null;
-  private voicesReady: Promise<void>;
 
-  private constructor() {
-    this.voicesReady = new Promise<void>((resolve) => {
-      if (!('speechSynthesis' in window)) { resolve(); return; }
-      const existing = window.speechSynthesis.getVoices();
-      if (existing.length > 0) { resolve(); return; }
-      const handler = () => {
-        window.speechSynthesis.removeEventListener('voiceschanged', handler);
-        resolve();
-      };
-      window.speechSynthesis.addEventListener('voiceschanged', handler);
-      // Safety net — some browsers fire the event inconsistently
-      setTimeout(resolve, 1500);
-    });
-  }
+  private session: TtsSession | null = null;
+  private status: ModelStatus = 'idle';
+  private currentVoiceId: VoiceId = DEFAULT_VOICE_ID;
+  private onProgressCb: ((e: ProgressEvent) => void) | null = null;
+  private onStatusCb: ((s: ModelStatus) => void) | null = null;
+  private loadPromise: Promise<void> | null = null;
 
   static getInstance(): TTSEngine {
     if (!TTSEngine._instance) TTSEngine._instance = new TTSEngine();
     return TTSEngine._instance;
   }
 
-  /** True if the browser supports SpeechSynthesis at all. */
-  static isSupported(): boolean {
-    return typeof window !== 'undefined' && 'speechSynthesis' in window;
+  getStatus(): ModelStatus {
+    return this.status;
   }
 
-  /** Resolves once the voice list is populated (or after a 1.5s safety timeout). */
-  ready(): Promise<void> {
-    return this.voicesReady;
+  getCurrentVoiceId(): VoiceId {
+    return this.currentVoiceId;
   }
 
-  /** English voices, sorted so premium/enhanced/neural appear first. */
-  getVoices(): VoiceInfo[] {
-    if (!TTSEngine.isSupported()) return [];
-    return window.speechSynthesis
-      .getVoices()
-      .filter((v) => v.lang.toLowerCase().startsWith('en'))
-      .map((v) => ({
-        id: v.voiceURI,
-        name: v.name,
-        lang: v.lang,
-        localService: v.localService,
-        premium: PREMIUM_RE.test(v.name),
-      }))
-      .sort((a, b) => {
-        if (a.premium !== b.premium) return a.premium ? -1 : 1;
-        if (a.localService !== b.localService) return a.localService ? -1 : 1;
-        return a.name.localeCompare(b.name);
-      });
-  }
+  /**
+   * Load a voice model (downloads if not already in OPFS).
+   * Safe to call repeatedly — resolves immediately if the same voice is already loaded.
+   */
+  async loadVoice(
+    voiceId: VoiceId,
+    onProgress?: (e: ProgressEvent) => void,
+    onStatus?: (s: ModelStatus) => void,
+  ): Promise<void> {
+    if (onProgress) this.onProgressCb = onProgress;
+    if (onStatus)   this.onStatusCb   = onStatus;
 
-  /** Returns the best voice id to use as a default — first premium, else first available. */
-  getDefaultVoiceId(): string | undefined {
-    const voices = this.getVoices();
-    return voices[0]?.id;
-  }
-
-  /** Speak a single chunk of text. Cancels anything currently queued. */
-  speak(text: string, opts: SpeakOptions = {}): void {
-    if (!TTSEngine.isSupported()) {
-      opts.onError?.(new Error('SpeechSynthesis not supported in this browser.'));
+    // Already loaded the right voice — just re-emit status
+    if (this.status === 'ready' && this.currentVoiceId === voiceId && this.session) {
+      this._setStatus('ready');
       return;
     }
-    // Always cancel to avoid queue buildup across sentences.
-    window.speechSynthesis.cancel();
 
-    const utter = new SpeechSynthesisUtterance(text);
-    if (opts.voiceURI) {
-      const match = window.speechSynthesis
-        .getVoices()
-        .find((v) => v.voiceURI === opts.voiceURI);
-      if (match) utter.voice = match;
+    // A load is in flight — wait for it (and maybe chain a switch after)
+    if (this.loadPromise && this.currentVoiceId === voiceId) {
+      return this.loadPromise;
     }
-    if (typeof opts.rate === 'number')  utter.rate  = Math.max(0.1, Math.min(10, opts.rate));
-    if (typeof opts.pitch === 'number') utter.pitch = Math.max(0, Math.min(2, opts.pitch));
-    utter.onend   = () => opts.onEnd?.();
-    utter.onerror = (e) => {
-      // "canceled" / "interrupted" aren't real errors for our flow
-      if (e.error === 'canceled' || e.error === 'interrupted') return;
-      opts.onError?.(new Error(e.error || 'SpeechSynthesis error'));
-    };
 
-    window.speechSynthesis.speak(utter);
+    this.currentVoiceId = voiceId;
+    this._setStatus('initializing');
+
+    this.loadPromise = (async () => {
+      try {
+        const session = await TtsSession.create({
+          voiceId,
+          wasmPaths: WASM_PATHS,
+          progress: (p: Progress) => {
+            const fraction = p.total > 0 ? Math.min(1, p.loaded / p.total) : 0;
+            this.onProgressCb?.({
+              loaded: p.loaded,
+              total: p.total,
+              file: p.url.split('/').pop() ?? p.url,
+              fraction,
+            });
+          },
+        });
+        this.session = session;
+        this._setStatus('ready');
+      } catch (err) {
+        console.error('[TTSEngine] loadVoice failed:', err);
+        this.session = null;
+        this._setStatus('error');
+        throw err instanceof Error ? err : new Error(String(err));
+      } finally {
+        this.loadPromise = null;
+      }
+    })();
+
+    return this.loadPromise;
   }
 
-  /** Stop any current or queued speech. */
-  cancel(): void {
-    if (TTSEngine.isSupported()) window.speechSynthesis.cancel();
+  /** Generate a WAV blob for a sentence. Requires loadVoice() to have succeeded. */
+  async generate(text: string): Promise<Blob> {
+    if (!this.session || this.status !== 'ready') {
+      throw new Error('TTS engine is not ready. Call loadVoice() first.');
+    }
+    return this.session.predict(text);
+  }
+
+  /** Return the voice ids currently cached in OPFS. */
+  async listStored(): Promise<string[]> {
+    try { return await pStored(); } catch { return []; }
+  }
+
+  /** Prefetch a voice model without activating it. */
+  async prefetch(voiceId: VoiceId, onProgress?: (e: ProgressEvent) => void): Promise<void> {
+    await pDownload(voiceId, (p: Progress) => {
+      const fraction = p.total > 0 ? Math.min(1, p.loaded / p.total) : 0;
+      onProgress?.({
+        loaded: p.loaded,
+        total: p.total,
+        file: p.url.split('/').pop() ?? p.url,
+        fraction,
+      });
+    });
+  }
+
+  /** Remove a specific voice's files from OPFS. */
+  async removeVoice(voiceId: VoiceId): Promise<void> {
+    try { await pRemove(voiceId); } catch { /* ignore */ }
+  }
+
+  /** Wipe all Piper data and reset the singleton so the next load re-downloads. */
+  reset(): void {
+    this.session = null;
+    this.status = 'idle';
+    this.loadPromise = null;
+    TTSEngine._instance = null;
+  }
+
+  /* ------- private ------- */
+  private _setStatus(s: ModelStatus) {
+    this.status = s;
+    this.onStatusCb?.(s);
   }
 }

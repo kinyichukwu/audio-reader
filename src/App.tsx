@@ -1,6 +1,14 @@
 import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import * as pdfjsLib from 'pdfjs-dist';
-import { TTSEngine, type VoiceInfo } from './tts';
+import {
+  TTSEngine,
+  deleteModelFromStorage,
+  normalizeVoiceId,
+  DEFAULT_VOICE_ID,
+  PIPER_VOICES,
+  type ModelStatus,
+  type ProgressEvent as TtsProgressEvent,
+} from './tts';
 
 /* ------------------------------------------------------------------ */
 /* Types & constants                                                   */
@@ -18,27 +26,25 @@ interface Document {
 }
 
 interface VoiceOption {
-  id: string;         // voiceURI
-  name: string;       // display name
+  id: string;
+  name: string;
   description: string;
   tier?: 'Premium';
 }
 
 interface Settings {
-  voice: string;      // voiceURI, or '' to use the first available default
+  voice: string;
   speed: number;
-  pitch: number;
   highlightColor: string;
   autoScroll: boolean;
 }
 
-/** Convert a VoiceInfo from the engine into a VoiceOption for the UI. */
-const toVoiceOption = (v: VoiceInfo): VoiceOption => ({
+const VOICES: VoiceOption[] = PIPER_VOICES.map((v) => ({
   id: v.id,
   name: v.name,
-  description: `${v.lang}${v.localService ? ' · Offline' : ' · Online'}`,
-  tier: v.premium ? 'Premium' : undefined,
-});
+  description: v.description,
+  tier: v.tier,
+}));
 
 const HIGHLIGHT_SWATCHES = [
   { value: 'rgba(248,160,16,0.28)',  label: 'Amber' },
@@ -49,9 +55,8 @@ const HIGHLIGHT_SWATCHES = [
 ];
 
 const DEFAULT_SETTINGS: Settings = {
-  voice: '',
+  voice: DEFAULT_VOICE_ID,
   speed: 1,
-  pitch: 1,
   highlightColor: 'rgba(248,160,16,0.28)',
   autoScroll: true,
 };
@@ -113,7 +118,11 @@ export default function App() {
   const [settings, setSettings] = useState<Settings>(() => {
     try {
       const raw = localStorage.getItem('aa-settings');
-      return raw ? { ...DEFAULT_SETTINGS, ...JSON.parse(raw) } : DEFAULT_SETTINGS;
+      const parsed = raw ? { ...DEFAULT_SETTINGS, ...JSON.parse(raw) } : DEFAULT_SETTINGS;
+      // Migrate stale voice ids from prior TTS backends (Kokoro / SpeechSynthesis)
+      // to a valid Piper voice.
+      parsed.voice = normalizeVoiceId(parsed.voice);
+      return parsed;
     } catch {
       return DEFAULT_SETTINGS;
     }
@@ -123,8 +132,10 @@ export default function App() {
     return raw ? parseInt(raw, 10) || 0 : 0;
   });
 
-  // Voice list (populated from OS once SpeechSynthesis voices are ready)
-  const [voices, setVoices] = useState<VoiceOption[]>([]);
+  // TTS model state
+  const [modelStatus, setModelStatus] = useState<ModelStatus>('idle');
+  const [modelProgress, setModelProgress] = useState<TtsProgressEvent | null>(null);
+  const [modelError, setModelError] = useState<string | null>(null);
 
   // Playback state
   const [currentIndex, setCurrentIndex] = useState(0);
@@ -135,11 +146,15 @@ export default function App() {
 
   const textContainerRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const currentAudioRef = useRef<HTMLAudioElement | null>(null);
   const isPlayingRef = useRef(false);
   const playbackRateRef = useRef(settings.speed);
-  const pitchRef = useRef(settings.pitch);
   const voiceRef = useRef(settings.voice);
   const activeGenerationId = useRef(0);
+
+  // Cache blob URLs per (docId, sentenceIdx, voice)
+  const audioCacheRef = useRef<Map<string, string | null>>(new Map());
+  const PRELOAD_AHEAD_COUNT = 3;
 
   const activeDoc = useMemo(
     () => documents.find(d => d.id === activeDocId) || null,
@@ -147,35 +162,24 @@ export default function App() {
   );
   const textChunks = activeDoc?.textChunks ?? [];
 
-  /* -------- Load voices from the OS once available -------- */
-  useEffect(() => {
+  /* -------- Load the selected Piper voice on mount -------- */
+  const loadVoice = useCallback((voiceId: string) => {
     const engine = TTSEngine.getInstance();
-    let cancelled = false;
+    setModelError(null);
+    return engine
+      .loadVoice(
+        normalizeVoiceId(voiceId),
+        (p) => setModelProgress(p),
+        (s) => { setModelStatus(s); if (s === 'ready') setModelProgress(null); },
+      )
+      .catch((err: Error) => {
+        setModelError(err.message);
+        setModelStatus('error');
+      });
+  }, []);
 
-    const load = () => {
-      if (cancelled) return;
-      const list = engine.getVoices().map(toVoiceOption);
-      setVoices(list);
-      // If the saved voice isn't in the list (first launch, or migrating
-      // from an old Kokoro voice id), pick the best default.
-      if (list.length > 0 && !list.find(v => v.id === voiceRef.current)) {
-        const def = engine.getDefaultVoiceId() ?? '';
-        voiceRef.current = def;
-        setSettings(s => ({ ...s, voice: def }));
-      }
-    };
-
-    engine.ready().then(load);
-    // Some browsers (Chrome) populate voices asynchronously even after ready()
-    if ('speechSynthesis' in window) {
-      window.speechSynthesis.addEventListener('voiceschanged', load);
-    }
-    return () => {
-      cancelled = true;
-      if ('speechSynthesis' in window) {
-        window.speechSynthesis.removeEventListener('voiceschanged', load);
-      }
-    };
+  useEffect(() => {
+    loadVoice(settings.voice);
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -183,9 +187,17 @@ export default function App() {
   useEffect(() => {
     try { localStorage.setItem('aa-settings', JSON.stringify(settings)); } catch {}
     playbackRateRef.current = settings.speed;
-    pitchRef.current = settings.pitch;
-    voiceRef.current = settings.voice;
-  }, [settings]);
+    if (currentAudioRef.current) currentAudioRef.current.playbackRate = settings.speed;
+    // When the voice changes, invalidate the sentence cache and load the
+    // new model (may trigger a ~20 MB download on first use).
+    if (voiceRef.current !== settings.voice) {
+      voiceRef.current = settings.voice;
+      // Revoke old blob URLs
+      audioCacheRef.current.forEach((url) => { if (url) URL.revokeObjectURL(url); });
+      audioCacheRef.current.clear();
+      loadVoice(settings.voice);
+    }
+  }, [settings, loadVoice]);
 
   useEffect(() => {
     localStorage.setItem('aa-listened-min', String(totalListenedMin));
@@ -204,43 +216,91 @@ export default function App() {
     isPlayingRef.current = false;
     setIsPlaying(false);
     setLoading(false);
-    TTSEngine.getInstance().cancel();
+    if (currentAudioRef.current) {
+      try {
+        currentAudioRef.current.onended = null;
+        currentAudioRef.current.pause();
+        currentAudioRef.current.src = '';
+      } catch {}
+      currentAudioRef.current = null;
+    }
   }, []);
 
-  const playSentence = (
+  const cacheKey = (docId: string, idx: number) => `${voiceRef.current}|${docId}:${idx}`;
+
+  const fetchAudioUrl = async (text: string): Promise<string | null> => {
+    try {
+      const engine = TTSEngine.getInstance();
+      const blob = await engine.generate(text);
+      return URL.createObjectURL(blob);
+    } catch (err) {
+      console.warn('[TTS] generate error:', err);
+      return null;
+    }
+  };
+
+  const preloadSentences = (docId: string, startIndex: number, chunks: string[]) => {
+    for (let i = startIndex; i <= startIndex + PRELOAD_AHEAD_COUNT && i < chunks.length; i++) {
+      const k = cacheKey(docId, i);
+      if (!audioCacheRef.current.has(k)) {
+        audioCacheRef.current.set(k, null);
+        fetchAudioUrl(chunks[i]).then((url) => {
+          if (url) audioCacheRef.current.set(k, url);
+          else audioCacheRef.current.delete(k);
+        });
+      }
+    }
+  };
+
+  const playSentence = async (
     docId: string,
     chunks: string[],
     index: number,
     genId: number
   ) => {
     if (index >= chunks.length) { haltPlayback(); return; }
+    setCurrentIndex(index);
+    setLoading(true);
+
+    const key = cacheKey(docId, index);
+    let url = audioCacheRef.current.get(key) ?? null;
+    if (!url) {
+      url = await fetchAudioUrl(chunks[index]);
+      if (url) audioCacheRef.current.set(key, url);
+    }
     if (genId !== activeGenerationId.current) return;
 
-    setCurrentIndex(index);
-    setLoading(false);
-
-    const engine = TTSEngine.getInstance();
-    engine.speak(chunks[index], {
-      voiceURI: voiceRef.current || undefined,
-      rate: playbackRateRef.current,
-      pitch: pitchRef.current,
-      onEnd: () => {
+    if (url) {
+      const audio = new Audio();
+      (audio as any).preservesPitch = true;
+      (audio as any).mozPreservesPitch = true;
+      (audio as any).webkitPreservesPitch = true;
+      audio.src = url;
+      audio.playbackRate = playbackRateRef.current;
+      audio.onended = () => {
         if (genId === activeGenerationId.current && isPlayingRef.current) {
-          // Credit ~6s of listening per sentence, scaled by speed
-          setTotalListenedMin(m => m + Math.round(6 / Math.max(0.5, playbackRateRef.current) / 60 * 10) / 10);
+          setTotalListenedMin((m) => m + 0); // time tracking handled at minute granularity
           playSentence(docId, chunks, index + 1, genId);
         }
-      },
-      onError: (err) => {
-        console.warn('[TTS] speak error:', err);
-        if (genId === activeGenerationId.current) haltPlayback();
-      },
-    });
+      };
+      if (currentAudioRef.current) {
+        try {
+          currentAudioRef.current.onended = null;
+          currentAudioRef.current.pause();
+        } catch {}
+      }
+      currentAudioRef.current = audio;
+      audio.play().catch(() => {});
+      setLoading(false);
+      preloadSentences(docId, index + 1, chunks);
 
-    // Persist progress on the active doc
-    setDocuments(docs =>
-      docs.map(d => (d.id === docId ? { ...d, lastReadIndex: index } : d))
-    );
+      setDocuments((docs) =>
+        docs.map((d) => (d.id === docId ? { ...d, lastReadIndex: index } : d))
+      );
+    } else {
+      setLoading(false);
+      haltPlayback();
+    }
   };
 
   const playFromIndex = (index: number) => {
@@ -255,6 +315,11 @@ export default function App() {
 
   const togglePlayPause = () => {
     if (!activeDoc) return;
+    if (modelStatus === 'initializing') return;
+    if (modelStatus === 'error') {
+      loadVoice(settings.voice).then(() => playFromIndex(currentIndex));
+      return;
+    }
     if (isPlayingRef.current) haltPlayback();
     else playFromIndex(currentIndex);
   };
@@ -340,26 +405,43 @@ export default function App() {
   };
 
   const updateSettings = (patch: Partial<Settings>) => {
-    // If the user changed voice/rate/pitch while playing, SpeechSynthesis
-    // can't mutate an in-flight utterance — restart the current sentence so
-    // the change is audible immediately.
-    const willRestart =
-      isPlayingRef.current &&
-      (patch.voice !== undefined || patch.speed !== undefined || patch.pitch !== undefined);
-    setSettings(s => ({ ...s, ...patch }));
-    if (willRestart) {
-      // Defer so the refs above are updated from the settings effect first
-      setTimeout(() => { if (isPlayingRef.current) playFromIndex(currentIndex); }, 0);
+    // Voice changes invalidate cache + reload model (handled in the settings
+    // effect). If the user was playing, restart the current sentence once
+    // the new voice is ready.
+    const voiceChanged = patch.voice !== undefined && patch.voice !== settings.voice;
+    const wasPlaying = isPlayingRef.current;
+    if (voiceChanged && wasPlaying) haltPlayback();
+    setSettings((s) => ({ ...s, ...patch }));
+    if (voiceChanged && wasPlaying) {
+      // Wait for the new voice to load, then resume
+      const wait = setInterval(() => {
+        if (TTSEngine.getInstance().getStatus() === 'ready') {
+          clearInterval(wait);
+          playFromIndex(currentIndex);
+        }
+      }, 200);
+      setTimeout(() => clearInterval(wait), 60_000); // safety
     }
+  };
+
+  const handleDeleteModel = async () => {
+    haltPlayback();
+    await deleteModelFromStorage();
+    audioCacheRef.current.forEach((url) => { if (url) URL.revokeObjectURL(url); });
+    audioCacheRef.current.clear();
+    TTSEngine.getInstance().reset();
+    setModelStatus('idle');
+    setModelProgress(null);
+    setModelError(null);
+    // Re-load the current voice (will trigger a download)
+    loadVoice(settings.voice);
   };
 
   const triggerUpload = () => fileInputRef.current?.click();
 
   /* -------- derived view props -------- */
   const activeVoice: VoiceOption =
-    voices.find(v => v.id === settings.voice) ??
-    voices[0] ??
-    { id: '', name: 'System default', description: 'Browser voice' };
+    VOICES.find((v) => v.id === settings.voice) ?? VOICES[0];
   const progress = activeDoc
     ? Math.round(((currentIndex + 1) / Math.max(1, activeDoc.totalSentences)) * 100)
     : 0;
@@ -433,6 +515,14 @@ export default function App() {
           uploadBusy={uploadBusy}
         />
 
+        {/* Model status banner ---------------------------------------- */}
+        <ModelStatusBanner
+          status={modelStatus}
+          progress={modelProgress}
+          error={modelError}
+          onRetry={() => loadVoice(settings.voice)}
+        />
+
         {/* Extra bottom pad when the mini-player is floating above the nav */}
         <div className={`flex-1 overflow-auto pb-nav ${isPlaying && activeDoc && view !== 'reader' ? 'pb-[152px] md:pb-[96px]' : ''}`}>
           {view === 'dashboard' && (
@@ -480,7 +570,6 @@ export default function App() {
               minutesLeft={minutesLeft}
               totalMinutes={totalMinutes}
               voice={activeVoice}
-              voices={voices}
               speed={settings.speed}
               onSpeedChange={s => updateSettings({ speed: s })}
               onVoiceChange={v => updateSettings({ voice: v })}
@@ -495,7 +584,8 @@ export default function App() {
             <SettingsView
               settings={settings}
               onChange={updateSettings}
-              voices={voices}
+              modelStatus={modelStatus}
+              onDeleteModel={handleDeleteModel}
             />
           )}
         </div>
@@ -520,6 +610,74 @@ export default function App() {
     </div>
   );
 }
+
+/* ==================================================================== */
+/* Model Status Banner                                                   */
+/* ==================================================================== */
+const ModelStatusBanner: React.FC<{
+  status: ModelStatus;
+  progress: TtsProgressEvent | null;
+  error: string | null;
+  onRetry: () => void;
+}> = ({ status, progress, error, onRetry }) => {
+  if (status === 'ready' || status === 'idle') return null;
+
+  const pct = progress ? Math.round(progress.fraction * 100) : 0;
+  const isLoading = status === 'initializing';
+
+  return (
+    <div
+      className={`mx-4 mt-2 mb-1 md:mx-8 rounded-2xl px-4 py-3 flex items-center gap-3 text-sm font-label transition-all ${
+        isLoading
+          ? 'bg-secondary-container text-on-secondary-container'
+          : 'bg-error-container text-on-error-container'
+      }`}
+      role="status"
+      aria-live="polite"
+    >
+      {isLoading ? (
+        <>
+          <span className="material-symbols-outlined text-[18px] animate-spin" style={{ animationDuration: '1.4s' }}>
+            progress_activity
+          </span>
+          <div className="flex-1 min-w-0">
+            <div className="font-medium leading-snug">
+              {pct === 0 ? 'Loading voice model…' : `Downloading voice — ${pct}%`}
+            </div>
+            {progress && progress.file && (
+              <div className="text-xs opacity-70 truncate mt-0.5">{progress.file}</div>
+            )}
+            {pct > 0 && (
+              <div className="mt-1.5 h-1 rounded-full bg-black/10 overflow-hidden">
+                <div
+                  className="h-full rounded-full bg-secondary transition-all duration-300"
+                  style={{ width: `${pct}%` }}
+                />
+              </div>
+            )}
+          </div>
+          <div className="text-xs font-semibold shrink-0 opacity-70">
+            {pct > 0 ? `${pct}%` : '…'}
+          </div>
+        </>
+      ) : (
+        <>
+          <span className="material-symbols-outlined text-[18px]">error_outline</span>
+          <div className="flex-1 min-w-0">
+            <div className="font-medium">Voice model failed to load</div>
+            {error && <div className="text-xs opacity-70 truncate mt-0.5">{error}</div>}
+          </div>
+          <button
+            onClick={onRetry}
+            className="shrink-0 px-3 py-1.5 rounded-full bg-secondary text-on-secondary text-xs font-semibold hover:opacity-90 active:scale-95 transition"
+          >
+            Retry
+          </button>
+        </>
+      )}
+    </div>
+  );
+};
 
 /* ==================================================================== */
 /* Bottom Nav (mobile)                                                   */
@@ -1050,7 +1208,6 @@ const ReaderView: React.FC<{
   minutesLeft: number;
   totalMinutes: number;
   voice: VoiceOption;
-  voices: VoiceOption[];
   speed: number;
   onSpeedChange: (s: number) => void;
   onVoiceChange: (v: string) => void;
@@ -1071,7 +1228,6 @@ const ReaderView: React.FC<{
   minutesLeft,
   totalMinutes,
   voice,
-  voices,
   speed,
   onSpeedChange,
   onVoiceChange,
@@ -1171,7 +1327,7 @@ const ReaderView: React.FC<{
                 onChange={e => onVoiceChange(e.target.value)}
                 className="w-full bg-surface-container-lowest rounded-xl px-3 py-2.5 font-label text-sm outline-none"
               >
-                {voices.map(v => (
+                {VOICES.map(v => (
                   <option key={v.id} value={v.id}>{v.name} — {v.description}</option>
                 ))}
               </select>
@@ -1245,7 +1401,6 @@ const ReaderView: React.FC<{
         onStep={onStep}
         onSliderChange={onSliderChange}
         voice={voice}
-        voices={voices}
         onVoiceChange={onVoiceChange}
         speed={speed}
         onSpeedChange={onSpeedChange}
@@ -1267,7 +1422,6 @@ const MobileAudioDock: React.FC<{
   onStep: (delta: number) => void;
   onSliderChange: (idx: number) => void;
   voice: VoiceOption;
-  voices: VoiceOption[];
   onVoiceChange: (v: string) => void;
   speed: number;
   onSpeedChange: (s: number) => void;
@@ -1283,7 +1437,6 @@ const MobileAudioDock: React.FC<{
   onStep,
   onSliderChange,
   voice,
-  voices,
   onVoiceChange,
   speed,
   onSpeedChange,
@@ -1374,7 +1527,7 @@ const MobileAudioDock: React.FC<{
                 onChange={e => onVoiceChange(e.target.value)}
                 className="w-full bg-surface-container-lowest rounded-xl px-3 py-2.5 font-label text-sm outline-none"
               >
-                {voices.map(v => (
+                {VOICES.map(v => (
                   <option key={v.id} value={v.id}>{v.name} — {v.description}</option>
                 ))}
               </select>
@@ -1413,8 +1566,23 @@ const MobileAudioDock: React.FC<{
 const SettingsView: React.FC<{
   settings: Settings;
   onChange: (patch: Partial<Settings>) => void;
-  voices: VoiceOption[];
-}> = ({ settings, onChange, voices }) => {
+  modelStatus: ModelStatus;
+  onDeleteModel: () => void;
+}> = ({ settings, onChange, modelStatus, onDeleteModel }) => {
+  const [confirmDelete, setConfirmDelete] = React.useState(false);
+  const statusLabel: Record<ModelStatus, string> = {
+    idle:         'Not downloaded',
+    initializing: 'Downloading…',
+    ready:        'Cached on device',
+    error:        'Download failed',
+  };
+  const statusColor: Record<ModelStatus, string> = {
+    idle:         'text-on-surface-variant',
+    initializing: 'text-secondary',
+    ready:        'text-tertiary',
+    error:        'text-error',
+  };
+
   return (
     <div className="p-4 md:p-8 lg:p-12 max-w-5xl space-y-8 md:space-y-10">
       <div>
@@ -1435,52 +1603,30 @@ const SettingsView: React.FC<{
             <div className="text-[10px] tracking-widest uppercase font-label text-on-surface-variant mb-2">
               Voice Type
             </div>
-            {voices.length === 0 ? (
-              <div className="text-xs text-on-surface-variant font-label p-4 rounded-xl bg-surface-container">
-                No voices detected on this device yet. Your browser may still be loading them — try again in a moment.
-              </div>
-            ) : (
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-3 max-h-[360px] overflow-y-auto pr-1">
-                {voices.map(v => {
-                  const selected = settings.voice === v.id;
-                  return (
-                    <button
-                      key={v.id}
-                      onClick={() => onChange({ voice: v.id })}
-                      className={`text-left p-4 rounded-xl transition-colors relative ${
-                        selected
-                          ? 'bg-surface-container-lowest shadow-ambient'
-                          : 'bg-surface-container hover:bg-surface-container-high'
-                      }`}
-                    >
-                      <div className="font-semibold font-label text-sm flex items-center gap-2">
-                        {v.name} {v.tier && <span className="text-[9px] tracking-widest uppercase text-tertiary-container">{v.tier}</span>}
-                      </div>
-                      <div className="text-xs text-on-surface-variant mt-1">{v.description}</div>
-                      {selected && (
-                        <Icon name="check_circle" className="absolute top-3 right-3 text-secondary text-[18px]" />
-                      )}
-                    </button>
-                  );
-                })}
-              </div>
-            )}
-          </div>
-
-          <div>
-            <div className="flex items-center justify-between text-[10px] tracking-widest uppercase font-label text-on-surface-variant mb-2">
-              <span>Pitch</span>
-              <span>{settings.pitch.toFixed(2)}</span>
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              {VOICES.map(v => {
+                const selected = settings.voice === v.id;
+                return (
+                  <button
+                    key={v.id}
+                    onClick={() => onChange({ voice: v.id })}
+                    className={`text-left p-4 rounded-xl transition-colors relative ${
+                      selected
+                        ? 'bg-surface-container-lowest shadow-ambient'
+                        : 'bg-surface-container hover:bg-surface-container-high'
+                    }`}
+                  >
+                    <div className="font-semibold font-label text-sm flex items-center gap-2">
+                      {v.name} {v.tier && <span className="text-[9px] tracking-widest uppercase text-tertiary-container">{v.tier}</span>}
+                    </div>
+                    <div className="text-xs text-on-surface-variant mt-1">{v.description}</div>
+                    {selected && (
+                      <Icon name="check_circle" className="absolute top-3 right-3 text-secondary text-[18px]" />
+                    )}
+                  </button>
+                );
+              })}
             </div>
-            <input
-              type="range"
-              min={0.8}
-              max={1.2}
-              step={0.01}
-              value={settings.pitch}
-              onChange={e => onChange({ pitch: parseFloat(e.target.value) })}
-              className="scrubber w-full"
-            />
           </div>
 
           <div>
@@ -1556,6 +1702,88 @@ const SettingsView: React.FC<{
               })}
             </div>
           </div>
+        </div>
+      </section>
+
+      {/* Voice Model Storage */}
+      <section className="grid grid-cols-12 gap-6 items-start">
+        <div className="col-span-12 md:col-span-4">
+          <h3 className="font-headline font-semibold">Voice Model</h3>
+          <p className="text-sm text-on-surface-variant mt-2 font-label">
+            Piper neural voice (~20 MB) runs entirely on-device via WebAssembly. Models are cached in the browser's private file system — they survive cache clears and work offline.
+          </p>
+        </div>
+        <div className="col-span-12 md:col-span-8 bg-surface-container-low rounded-2xl p-6 space-y-4">
+          <div className="flex items-center gap-3">
+            <div className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 ${
+              modelStatus === 'ready' ? 'bg-tertiary-container/40' :
+              modelStatus === 'initializing' ? 'bg-secondary-container' :
+              modelStatus === 'error' ? 'bg-error-container/40' :
+              'bg-surface-container'
+            }`}>
+              <Icon
+                name={
+                  modelStatus === 'ready' ? 'check_circle' :
+                  modelStatus === 'initializing' ? 'downloading' :
+                  modelStatus === 'error' ? 'error_outline' :
+                  'cloud_download'
+                }
+                className={`text-[20px] ${statusColor[modelStatus]} ${modelStatus === 'initializing' ? 'animate-pulse' : ''}`}
+              />
+            </div>
+            <div className="min-w-0">
+              <div className="font-semibold font-label text-sm">
+                Piper · {VOICES.find(v => v.id === settings.voice)?.name ?? 'Voice'} (low)
+              </div>
+              <div className={`text-xs font-label mt-0.5 ${statusColor[modelStatus]}`}>
+                {statusLabel[modelStatus]}
+              </div>
+            </div>
+          </div>
+
+          <div className="space-y-2">
+            {[
+              { label: 'Storage location', value: 'Origin Private File System (OPFS)' },
+              { label: 'Persists after cache clear', value: 'Yes' },
+              { label: 'Download size', value: '~20 MB per voice' },
+              { label: 'Runs on', value: 'WebAssembly (CPU, all devices)' },
+            ].map(row => (
+              <div key={row.label} className="flex justify-between items-center py-1 border-b border-surface-container last:border-0">
+                <span className="text-xs text-on-surface-variant font-label">{row.label}</span>
+                <span className="text-xs font-label font-medium">{row.value}</span>
+              </div>
+            ))}
+          </div>
+
+          {modelStatus === 'ready' && (
+            confirmDelete ? (
+              <div className="flex items-center gap-3 p-3 rounded-xl bg-error-container/30">
+                <span className="flex-1 text-xs font-label text-on-surface">
+                  Delete all cached voices? They will re-download next time.
+                </span>
+                <button
+                  onClick={() => { setConfirmDelete(false); onDeleteModel(); }}
+                  className="px-3 py-1.5 rounded-full bg-error text-on-primary text-xs font-semibold font-label hover:opacity-90 active:scale-95 transition"
+                >
+                  Delete
+                </button>
+                <button
+                  onClick={() => setConfirmDelete(false)}
+                  className="px-3 py-1.5 rounded-full bg-surface-container text-on-surface text-xs font-semibold font-label hover:bg-surface-container-high active:scale-95 transition"
+                >
+                  Cancel
+                </button>
+              </div>
+            ) : (
+              <button
+                onClick={() => setConfirmDelete(true)}
+                className="flex items-center gap-2 text-sm font-label text-on-surface-variant hover:text-error transition-colors min-h-[44px]"
+              >
+                <Icon name="delete_outline" className="text-[18px]" />
+                Remove cached voices from device
+              </button>
+            )
+          )}
         </div>
       </section>
 
