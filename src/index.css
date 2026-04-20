@@ -4,10 +4,16 @@
 
 :root {
   color-scheme: light;
-  /* Consumed by mobile bottom-nav + floating docks. */
+  /* Bottom nav height — used by docks and padding helpers.
+     Set to 0 on desktop where the nav is hidden. */
   --bottom-nav-h: 68px;
   --safe-bottom: env(safe-area-inset-bottom, 0px);
   --safe-top: env(safe-area-inset-top, 0px);
+}
+@media (min-width: 768px) {
+  :root {
+    --bottom-nav-h: 0px;
+  }
 }
 
 html, body, #root {

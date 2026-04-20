@@ -2,7 +2,7 @@
 
 A local, privacy-first PDF-to-audio reader. Upload any PDF and it gets converted to natural-sounding speech using the Kokoro AI model — entirely on your own machine. No cloud, no accounts, no data leaves your device.
 
-![Dashboard](https://img.shields.io/badge/status-active-brightgreen) ![Local](https://img.shields.io/badge/runs-100%25%20locally-blue)
+![Status](https://img.shields.io/badge/status-active-brightgreen) ![Local](https://img.shields.io/badge/runs-100%25%20locally-blue) ![PWA](https://img.shields.io/badge/PWA-installable-purple)
 
 ---
 
@@ -12,7 +12,7 @@ A local, privacy-first PDF-to-audio reader. Upload any PDF and it gets converted
 - 🔊 **AI narration** — Kokoro 82M TTS model, multiple voices
 - 📚 **In-session library** — thumbnails, progress tracking, resume playback
 - ⚡ **Speed control** — 1x / 1.25x / 1.5x / 2x with pitch preservation (no chipmunk effect)
-- 📱 **Mobile-friendly** — works in any browser, designed for phone use
+- 📱 **Installable PWA** — add to home screen on iOS and Android, works like a native app
 - 🔒 **Fully local** — model runs on your CPU/GPU via ONNX Runtime
 
 ---
@@ -24,7 +24,7 @@ A local, privacy-first PDF-to-audio reader. Upload any PDF and it gets converted
 | [Node.js](https://nodejs.org) | 18 or higher |
 | npm | comes with Node.js |
 
-> **First run needs internet** — the Kokoro model (~88MB) is downloaded automatically from HuggingFace and cached locally inside `server/models/`. After that, the app works fully offline.
+> **First run needs internet** — the Kokoro model (~88MB) downloads automatically from HuggingFace and caches in `server/models/`. After that the app and all fonts work fully offline.
 
 ---
 
@@ -89,6 +89,31 @@ Then open **http://localhost:5173** in your browser.
 
 ---
 
+## Installing as an App (PWA)
+
+Auditory Architect is a Progressive Web App — you can install it on any device and it behaves like a native app (full screen, home-screen icon, no browser chrome).
+
+### iPhone / iPad (iOS 16.4+)
+1. Open `http://localhost:5173` in **Safari**
+2. Tap the **Share** button (box with arrow)
+3. Tap **Add to Home Screen**
+4. Tap **Add** — the app appears on your home screen
+
+### Android (Chrome)
+1. Open `http://localhost:5173` in **Chrome**
+2. Tap the **⋮ menu** (top right)
+3. Tap **Add to Home screen** or **Install app**
+4. Tap **Install**
+
+### Desktop (Chrome / Edge)
+1. Open `http://localhost:5173`
+2. Click the **install icon** (⊕) in the address bar
+3. Click **Install**
+
+> **Note:** The device running the app must be able to reach the machine running the server on port 3001. On the same computer this is automatic (`localhost`). To use it from another device on your network, replace `localhost` with your computer's local IP address (e.g. `192.168.x.x:5173`) and start the server with `node index.js` — no other changes needed.
+
+---
+
 ## How it works
 
 ```
@@ -107,6 +132,8 @@ Browser (React + PDF.js)
 
 The frontend proxies `/api/generate` requests to `localhost:3001`. The model runs on your machine using ONNX Runtime — no GPU required, though it will use one if available.
 
+A service worker precaches all app assets (JS, CSS, fonts) so the UI loads instantly and offline. Audio generation still requires the local server to be running.
+
 ---
 
 ## Project Structure
@@ -121,9 +148,11 @@ audio-reader/
 │   ├── worker.js         # Individual TTS worker
 │   └── models/           # ← Auto-downloaded, gitignored (88MB)
 ├── public/
+│   ├── icon.svg          # App icon (all platforms)
+│   └── manifest.json     # PWA manifest
 ├── index.html
 ├── tailwind.config.js
-└── vite.config.ts        # Proxies /api → localhost:3001
+└── vite.config.ts        # Proxies /api → localhost:3001, configures PWA
 ```
 
 ---
@@ -147,10 +176,16 @@ Switch voices in the **Settings** view or from the Audio Curator panel while rea
 > The backend is still warming up. Wait for all 3 workers to print `Model completely loaded!` in the server terminal.
 
 **Audio doesn't play / no sound**
-> Check the server terminal is running and shows the ready message. The frontend at `localhost:5173` proxies audio requests to `localhost:3001` — both must be running.
+> Check the server terminal is running and shows the ready message. The frontend proxies audio requests to `localhost:3001` — both processes must be running.
 
 **First boot is very slow**
 > The 88MB model is downloading from HuggingFace. This only happens once. Check your internet connection if it stalls for more than 5 minutes.
+
+**Can't install as PWA on iPhone**
+> Must use Safari — Chrome and Firefox on iOS don't support PWA installation.
+
+**App installed but audio doesn't work on my phone**
+> The phone needs to reach your computer's local server. Make sure both are on the same Wi-Fi network and start the frontend with `npm run dev -- --host` to expose it on your local IP.
 
 **Port already in use**
 > If `3001` is taken, edit `server/index.js` (change `const PORT = 3001`) and `vite.config.ts` (update the proxy target) to match.
@@ -159,9 +194,9 @@ Switch voices in the **Settings** view or from the Audio Curator panel while rea
 
 ## Roadmap
 
+- [x] PWA — installable on iOS, Android, and desktop
 - [ ] IndexedDB persistence — library survives page reloads
-- [ ] Client-side TTS via WebGPU — eliminate the Node server entirely
-- [ ] PWA / installable home-screen app
+- [ ] Client-side TTS via WebGPU — eliminate the Node server, works fully offline
 - [ ] Local AI summaries per chapter
 
 ---

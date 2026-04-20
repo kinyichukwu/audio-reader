@@ -1,0 +1,20 @@
+{
+  "name": "Auditory Architect",
+  "short_name": "Auditory",
+  "description": "Local PDF-to-audio reader powered by Kokoro AI — no cloud, no accounts.",
+  "start_url": "/",
+  "display": "standalone",
+  "orientation": "portrait",
+  "theme_color": "#575f75",
+  "background_color": "#faf8fe",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ],
+  "categories": ["books", "education", "productivity"],
+  "screenshots": []
+}

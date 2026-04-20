@@ -411,7 +411,7 @@ export default function App() {
 
   /* -------- render -------- */
   return (
-    <div className="min-h-screen flex bg-surface text-on-surface font-body">
+    <div className="h-full flex bg-surface text-on-surface font-body">
       <input
         ref={fileInputRef}
         type="file"
@@ -472,7 +472,8 @@ export default function App() {
           uploadBusy={uploadBusy}
         />
 
-        <div className="flex-1 overflow-auto pb-nav">
+        {/* Extra bottom pad when the mini-player is floating above the nav */}
+        <div className={`flex-1 overflow-auto pb-nav ${isPlaying && activeDoc && view !== 'reader' ? 'pb-[152px] md:pb-[96px]' : ''}`}>
           {view === 'dashboard' && (
             <DashboardView
               documents={documents}
@@ -566,7 +567,7 @@ const BottomNav: React.FC<{
 }> = ({ view, onViewChange }) => {
   return (
     <nav
-      className="md:hidden fixed bottom-0 left-0 right-0 bg-surface-container-low/95 backdrop-blur-lg z-40 safe-bottom"
+      className="md:hidden fixed bottom-0 left-0 right-0 bg-surface-container-low/95 backdrop-blur-lg z-40 safe-bottom" role="navigation"
       style={{ height: 'calc(var(--bottom-nav-h) + var(--safe-bottom))' }}
     >
       <div className="h-[var(--bottom-nav-h)] flex items-stretch">
@@ -738,7 +739,9 @@ const DashboardView: React.FC<{
           </div>
           <h3 className="text-xl font-headline font-semibold">Architect your auditory experience</h3>
           <p className="text-sm text-on-surface-variant mt-1">
-            Drag and drop your PDF files here.  Max file size 50MB.
+            <span className="hidden md:inline">Drag and drop your PDF here, or </span>
+            <span className="md:hidden">Tap </span>
+            select a file below. Max 50MB.
           </p>
           <div className="flex gap-3 mt-6">
             <button
@@ -802,7 +805,7 @@ const DashboardView: React.FC<{
                         onOpenDoc(doc.id);
                         if (doc.id === activeDocId) onTogglePlay();
                       }}
-                      className="w-10 h-10 rounded-full bg-secondary text-on-secondary flex items-center justify-center hover:scale-[.97] transition-transform"
+                      className="w-11 h-11 rounded-full bg-secondary text-on-secondary flex items-center justify-center hover:scale-[.97] transition-transform shrink-0"
                     >
                       <Icon
                         name={doc.id === activeDocId && isPlaying ? 'pause' : 'play_arrow'}
@@ -973,7 +976,7 @@ const LibraryView: React.FC<{
             <span className="text-[10px] tracking-widest uppercase font-label text-tertiary-container font-bold">
               Now Reading
             </span>
-            <h3 className="text-2xl font-headline font-bold mt-2 leading-snug">{activeDoc.name}</h3>
+            <h3 className="text-2xl font-headline font-bold mt-2 leading-snug line-clamp-2 break-words">{activeDoc.name}</h3>
             <p className="text-on-surface-variant text-sm mt-2 leading-relaxed">
               {activeDoc.textChunks[0]?.slice(0, 180)}…
             </p>
@@ -1020,7 +1023,12 @@ const LibraryView: React.FC<{
         <div className="flex items-center justify-between mb-4">
           <h3 className="font-headline font-semibold text-lg">Recent Uploads</h3>
         </div>
-        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-4">
+        {sorted.length === 0 && (
+          <div className="col-span-full text-center py-8 text-on-surface-variant font-label text-sm">
+            No documents yet — upload a PDF to get started.
+          </div>
+        )}
+        <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-4">
           {sorted.map(doc => {
             const pct = Math.round((doc.lastReadIndex / Math.max(1, doc.totalSentences)) * 100);
             return (
@@ -1050,8 +1058,7 @@ const LibraryView: React.FC<{
           })}
           <button
             onClick={onUpload}
-            className="aspect-[3/4] rounded-2xl bg-surface-container-low flex flex-col items-center justify-center text-on-surface-variant hover:bg-surface-container transition-colors font-label text-sm gap-2"
-            style={{ minHeight: '220px' }}
+            className="min-h-[180px] rounded-2xl bg-surface-container-low flex flex-col items-center justify-center text-on-surface-variant hover:bg-surface-container transition-colors font-label text-sm gap-2"
           >
             <Icon name="add_circle" className="text-[32px] text-secondary" />
             Add New PDF
@@ -1108,7 +1115,7 @@ const ReaderView: React.FC<{
 }) => {
   if (!activeDoc) {
     return (
-      <div className="p-12 flex flex-col items-center justify-center h-full text-center gap-4">
+      <div className="p-8 flex flex-col items-center justify-center min-h-[60vh] text-center gap-4">
         <div className="w-16 h-16 rounded-2xl bg-surface-container-low flex items-center justify-center">
           <Icon name="auto_stories" className="text-[28px] text-on-surface-variant" />
         </div>
@@ -1128,7 +1135,7 @@ const ReaderView: React.FC<{
 
   return (
     <>
-      <div className="p-4 md:p-8 lg:p-10 grid grid-cols-12 gap-4 md:gap-6 pb-[220px] lg:pb-0">
+      <div className="p-4 md:p-8 lg:p-10 grid grid-cols-12 gap-4 md:gap-6 pb-[320px] lg:pb-0">
         {/* Document column */}
         <article className="col-span-12 lg:col-span-8 bg-surface-container-lowest rounded-2xl p-5 md:p-8 lg:p-12 shadow-ambient">
           <div className="text-[10px] tracking-widest uppercase font-label text-on-surface-variant">
@@ -1140,7 +1147,7 @@ const ReaderView: React.FC<{
 
           <div
             ref={textContainerRef}
-            className="mt-6 md:mt-8 md:max-h-[calc(100vh-260px)] md:overflow-y-auto md:pr-2 leading-[1.85] md:leading-[1.9] text-[16px] md:text-[17px] text-on-surface font-body"
+            className="mt-6 md:mt-8 md:max-h-[calc(100dvh-260px)] md:overflow-y-auto md:overscroll-contain md:pr-2 leading-[1.85] md:leading-[1.9] text-[16px] md:text-[17px] text-on-surface font-body"
           >
             {textChunks.map((chunk, idx) => {
               const isActive = idx === currentIndex;
@@ -1330,7 +1337,7 @@ const MobileAudioDock: React.FC<{
           >
             <div className="flex items-center gap-2 text-[11px] font-label text-on-surface-variant">
               <span className="truncate">{voice.name} — {voice.description}</span>
-              {loading && <span className="text-tertiary-container">• loading</span>}
+              {loading && <span className="text-tertiary-container shrink-0">• loading</span>}
             </div>
             <div className="mt-1.5 h-1.5 bg-surface-container-highest rounded-full overflow-hidden">
               <div className="h-full bg-secondary rounded-full" style={{ width: `${progress}%` }} />
@@ -1343,7 +1350,7 @@ const MobileAudioDock: React.FC<{
           <div className="flex items-center gap-1 shrink-0">
             <button
               onClick={() => onStep(-1)}
-              className="w-9 h-9 rounded-full hover:bg-surface-container flex items-center justify-center text-on-surface-variant"
+              className="w-11 h-11 rounded-full hover:bg-surface-container flex items-center justify-center text-on-surface-variant"
               aria-label="Previous"
             >
               <Icon name="skip_previous" className="text-[22px]" />
@@ -1357,14 +1364,14 @@ const MobileAudioDock: React.FC<{
             </button>
             <button
               onClick={() => onStep(1)}
-              className="w-9 h-9 rounded-full hover:bg-surface-container flex items-center justify-center text-on-surface-variant"
+              className="w-11 h-11 rounded-full hover:bg-surface-container flex items-center justify-center text-on-surface-variant"
               aria-label="Next"
             >
               <Icon name="skip_next" className="text-[22px]" />
             </button>
             <button
               onClick={() => setExpanded(e => !e)}
-              className="w-9 h-9 rounded-full hover:bg-surface-container flex items-center justify-center text-on-surface-variant"
+              className="w-11 h-11 rounded-full hover:bg-surface-container flex items-center justify-center text-on-surface-variant"
               aria-label={expanded ? 'Collapse' : 'Expand'}
             >
               <Icon name={expanded ? 'expand_more' : 'expand_less'} className="text-[22px]" />
@@ -1414,7 +1421,7 @@ const MobileAudioDock: React.FC<{
                   <button
                     key={s}
                     onClick={() => onSpeedChange(s)}
-                    className={`flex-1 py-1.5 rounded-full font-label text-xs transition-colors ${
+                    className={`flex-1 py-3 rounded-full font-label text-xs transition-colors ${
                       speed === s
                         ? 'bg-secondary text-on-secondary font-semibold'
                         : 'text-on-surface-variant'
@@ -1528,26 +1535,28 @@ const SettingsView: React.FC<{
           </p>
         </div>
         <div className="col-span-12 md:col-span-8 bg-surface-container-low rounded-2xl p-6 space-y-5">
-          <div className="flex items-center justify-between">
+          <button
+            onClick={() => onChange({ autoScroll: !settings.autoScroll })}
+            className="flex items-center justify-between w-full min-h-[44px] text-left"
+          >
             <div>
               <div className="font-semibold font-label text-sm">Auto-scroll document</div>
               <div className="text-xs text-on-surface-variant mt-0.5">
                 Keep the active sentence always in view.
               </div>
             </div>
-            <button
-              onClick={() => onChange({ autoScroll: !settings.autoScroll })}
-              className={`w-11 h-6 rounded-full transition-colors ${
+            <div
+              className={`shrink-0 w-12 h-7 rounded-full transition-colors relative ${
                 settings.autoScroll ? 'bg-secondary' : 'bg-surface-container-highest'
               }`}
             >
               <div
-                className={`w-5 h-5 rounded-full bg-surface-container-lowest shadow transform transition-transform ${
-                  settings.autoScroll ? 'translate-x-5' : 'translate-x-0.5'
+                className={`absolute top-1 w-5 h-5 rounded-full bg-surface-container-lowest shadow transform transition-transform ${
+                  settings.autoScroll ? 'translate-x-6' : 'translate-x-1'
                 }`}
               />
-            </button>
-          </div>
+            </div>
+          </button>
 
           <div>
             <div className="text-[10px] tracking-widest uppercase font-label text-on-surface-variant mb-2">
@@ -1560,7 +1569,7 @@ const SettingsView: React.FC<{
                   <button
                     key={sw.label}
                     onClick={() => onChange({ highlightColor: sw.value })}
-                    className={`w-9 h-9 rounded-full flex items-center justify-center transition-transform ${
+                    className={`w-11 h-11 rounded-full flex items-center justify-center transition-transform ${
                       selected ? 'scale-110 ring-2 ring-secondary ring-offset-2 ring-offset-surface-container-low' : ''
                     }`}
                     style={{ backgroundColor: sw.value }}
@@ -1615,7 +1624,10 @@ const MiniPlayer: React.FC<{
   onOpenReader: () => void;
 }> = ({ doc, currentIndex, progress, minutesLeft, isPlaying, onTogglePlay, onStep, onOpenReader }) => {
   return (
-    <div className="fixed left-1/2 -translate-x-1/2 w-[min(680px,calc(100%-1.5rem))] md:w-[min(680px,calc(100%-3rem))] bottom-[calc(68px+env(safe-area-inset-bottom)+0.5rem)] md:bottom-6 glass-dock rounded-2xl p-3 flex items-center gap-3 z-40">
+    <div
+      className="fixed left-1/2 -translate-x-1/2 w-[min(680px,calc(100%-1.5rem))] glass-dock rounded-2xl p-3 flex items-center gap-3 z-50"
+      style={{ bottom: 'calc(var(--bottom-nav-h) + var(--safe-bottom) + 1.5rem)' }}
+    >
       <button
         onClick={onOpenReader}
         className="w-11 h-12 rounded-lg overflow-hidden bg-surface-container-high flex items-center justify-center shrink-0"
@@ -1640,21 +1652,24 @@ const MiniPlayer: React.FC<{
       <div className="flex items-center gap-1">
         <button
           onClick={() => onStep(-1)}
-          className="w-9 h-9 rounded-full hover:bg-surface-container flex items-center justify-center text-on-surface-variant"
+          aria-label="Previous sentence"
+          className="w-11 h-11 rounded-full hover:bg-surface-container flex items-center justify-center text-on-surface-variant"
         >
-          <Icon name="skip_previous" className="text-[20px]" />
+          <Icon name="skip_previous" className="text-[22px]" />
         </button>
         <button
           onClick={onTogglePlay}
-          className="w-10 h-10 rounded-full bg-secondary text-on-secondary flex items-center justify-center hover:scale-95 transition-transform"
+          aria-label={isPlaying ? 'Pause' : 'Play'}
+          className="w-11 h-11 rounded-full bg-secondary text-on-secondary flex items-center justify-center hover:scale-95 transition-transform"
         >
-          <Icon name={isPlaying ? 'pause' : 'play_arrow'} className="text-[22px]" />
+          <Icon name={isPlaying ? 'pause' : 'play_arrow'} className="text-[24px]" />
         </button>
         <button
           onClick={() => onStep(1)}
-          className="w-9 h-9 rounded-full hover:bg-surface-container flex items-center justify-center text-on-surface-variant"
+          aria-label="Next sentence"
+          className="w-11 h-11 rounded-full hover:bg-surface-container flex items-center justify-center text-on-surface-variant"
         >
-          <Icon name="skip_next" className="text-[20px]" />
+          <Icon name="skip_next" className="text-[22px]" />
         </button>
       </div>
     </div>
