@@ -44,7 +44,7 @@ const CLONE_STEPS: Array<{ label: string; command: string; note?: string }> = [
   {
     label: 'Install dependencies',
     command: 'npm install',
-    note: 'Pulls React, Vite, pdf.js, and kokoro-js. ~200 MB on disk.',
+    note: 'Pulls React, Vite, pdf.js, kokoro-js, and transformers.js/onnxruntime-web. Roughly 650 MB in node_modules — transformers.js is the bulk of that.',
   },
   {
     label: 'Start the dev server',

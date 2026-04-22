@@ -113,10 +113,15 @@ export function downloadBlob(blob: Blob, filename: string): void {
   a.rel = 'noopener';
   document.body.appendChild(a);
   a.click();
+  // Revoke on a short delay rather than next tick: iOS Safari in particular
+  // can abort the download if the blob URL is revoked before the save
+  // dialog / Files-app handoff has grabbed a reference. 1500 ms is
+  // comfortably longer than any browser needs but short enough that
+  // multi-export flows don't accumulate blob URLs.
   setTimeout(() => {
     a.remove();
     URL.revokeObjectURL(url);
-  }, 0);
+  }, 1500);
 }
 
 /** Sanitize a PDF name into a safe filesystem stem. */

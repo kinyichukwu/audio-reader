@@ -137,8 +137,8 @@ export default function App() {
     try {
       const raw = localStorage.getItem('aa-settings');
       const parsed = raw ? { ...DEFAULT_SETTINGS, ...JSON.parse(raw) } : DEFAULT_SETTINGS;
-      // Migrate stale voice ids from prior TTS backends (Kokoro / SpeechSynthesis)
-      // to a valid Piper voice.
+      // Migrate stale voice ids from prior TTS backends (Piper / SpeechSynthesis)
+      // to a valid Kokoro voice.
       parsed.voice = normalizeVoiceId(parsed.voice);
       return parsed;
     } catch {
@@ -485,7 +485,7 @@ export default function App() {
    *     text-content work isn't holding a canvas alive too
    *   - `pdf.destroy()` as soon as we have what we need, freeing the
    *     internal worker's page caches
-   *   - auto-play is gated on `ensureVoiceReady` (the 63 MB Piper load
+   *   - auto-play is gated on `ensureVoiceReady` (the ~85 MB Kokoro load
    *     happens after the PDF is cleaned up, not on top of it)
    */
   const processFile = async (file: File) => {
@@ -535,7 +535,7 @@ export default function App() {
 
       if (validChunks.length > 0) {
         // Defer voice load + playback so the view transition commits first.
-        // ensureVoiceReady() will pay the ~63 MB cost AFTER the PDF has
+        // ensureVoiceReady() will pay the ~85 MB cost AFTER the PDF has
         // been torn down, not while both sit in memory.
         setTimeout(() => {
           const genId = Date.now();
@@ -595,7 +595,11 @@ export default function App() {
     if (voiceChanged && wasPlaying) haltPlayback();
     setSettings((s) => ({ ...s, ...patch }));
     if (voiceChanged && wasPlaying) {
-      // Wait for the new voice to load, then resume
+      // Wait for the new voice to load, then resume.
+      // TODO: if the user changes voice a second time or navigates away
+      // while still loading, this interval keeps polling until the 60 s
+      // safety timeout. Consider tracking via activeGenerationId so a new
+      // gesture invalidates the pending resume.
       const wait = setInterval(() => {
         if (TTSEngine.getInstance().getStatus() === 'ready') {
           clearInterval(wait);

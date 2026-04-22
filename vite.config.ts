@@ -1,10 +1,58 @@
-import { defineConfig } from 'vite'
+import { defineConfig, type Plugin } from 'vite'
 import react from '@vitejs/plugin-react'
 import { VitePWA } from 'vite-plugin-pwa'
+import { createReadStream, statSync } from 'node:fs'
+import { resolve as resolvePath } from 'node:path'
+
+/**
+ * Dev-only middleware: serve /ort/* from public/ort/ ourselves so that
+ * onnxruntime-web's dynamic `import('/ort/ort-wasm-simd-threaded.jsep.mjs')`
+ * resolves cleanly. In `vite dev` any module import whose URL points inside
+ * /public/ is refused by Vite with:
+ *   "This file is in /public and will be copied as-is during build …
+ *    should not be imported from source code."
+ * — because /public/ bypasses the module pipeline. By matching /ort/* early
+ * in configureServer() we serve the .mjs loader and its .wasm companion as
+ * plain static assets with the correct Content-Type, before Vite's own
+ * public-asset handler gets a look.
+ *
+ * Production (vite build / vite preview / Vercel) already serves these from
+ * dist/ort/ (copied from public/ort/), so this plugin only runs in dev.
+ */
+function serveOrtInDev(): Plugin {
+  return {
+    name: 'serve-ort-in-dev',
+    apply: 'serve',
+    configureServer(server) {
+      const ortDir = resolvePath(server.config.root, 'public', 'ort')
+      server.middlewares.use('/ort', (req, res, next) => {
+        // req.url is relative to the mount path, e.g. '/ort-wasm-simd-threaded.jsep.mjs'
+        const url = (req.url ?? '/').split('?')[0].split('#')[0]
+        // Reject path traversal.
+        if (url.includes('..')) { next(); return }
+        const fsPath = resolvePath(ortDir, '.' + url)
+        if (!fsPath.startsWith(ortDir)) { next(); return }
+        let stat
+        try { stat = statSync(fsPath) } catch { next(); return }
+        if (!stat.isFile()) { next(); return }
+        const ct = url.endsWith('.mjs')
+          ? 'text/javascript; charset=utf-8'
+          : url.endsWith('.wasm')
+            ? 'application/wasm'
+            : 'application/octet-stream'
+        res.setHeader('Content-Type', ct)
+        res.setHeader('Content-Length', String(stat.size))
+        res.setHeader('Cache-Control', 'no-cache')
+        createReadStream(fsPath).pipe(res)
+      })
+    },
+  }
+}
 
 // https://vitejs.dev/config/
 export default defineConfig({
   plugins: [
+    serveOrtInDev(),
     react(),
     VitePWA({
       registerType: 'autoUpdate',
@@ -13,7 +61,7 @@ export default defineConfig({
       manifest: {
         name: 'Auditory Architect',
         short_name: 'Auditory',
-        description: 'Local PDF-to-audio reader powered by Piper neural voices — no cloud, no accounts.',
+        description: 'Local PDF-to-audio reader powered by Kokoro-82M neural voices — no cloud, no accounts.',
         start_url: '/',
         display: 'standalone',
         orientation: 'portrait',
