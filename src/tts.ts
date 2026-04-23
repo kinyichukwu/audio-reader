@@ -1,22 +1,29 @@
 /**
- * TTSEngine — thin wrapper around kokoro-js (Kokoro-82M v1.0).
+ * TTSEngine — Kokoro-82M with two execution backends.
+ *
+ * Backend 1 (preferred, default dev path): local Node server at
+ *   http://localhost:3001. Runs fp32 kokoro-js via onnxruntime-node —
+ *   reference quality, fast on any laptop, no browser RAM ceiling.
+ *   See `server/index.js`. On module init we probe /api/health; if it
+ *   answers `ready: true`, every generate()/stream() call routes there.
+ *
+ * Backend 2 (fallback, Vercel demo): in-browser kokoro-js +
+ *   onnxruntime-web with q8 weights. ~85 MB download, lower quality
+ *   but keeps the hosted demo self-contained with zero backend.
  *
  * Why Kokoro over Piper: Kokoro-82M is a 325M-parameter StyleTTS-family
- * model quantized to ~85 MB (q8). Voice quality is comparable to
- * commercial cloud TTS (ElevenLabs, Google, Azure) and dramatically
- * better than Piper's "low" models.
+ * model with voice quality comparable to commercial cloud TTS and
+ * dramatically better than Piper's "low" models.
  *
- * Runs entirely client-side via @huggingface/transformers (onnxruntime-web
- * under the hood). First load downloads the weights once, transformers.js
- * caches them in IndexedDB — subsequent loads are instant and offline.
- *
- * Primary use case in this app: full-document synthesis to a downloadable
- * audio file. That sidesteps every mobile-browser audio-pipeline issue
- * (codec resampling, AVFoundation warble, tab-mode interrupts) by letting
- * the user play the output in their OS-native audio app.
+ * Primary use case in this app: full-document synthesis to a
+ * downloadable audio file. That sidesteps every mobile-browser
+ * audio-pipeline issue (codec resampling, AVFoundation warble, tab-mode
+ * interrupts) by letting the user play the output in their OS-native
+ * audio app.
  */
 import { KokoroTTS, env as kokoroEnv } from 'kokoro-js';
 import { env as transformersEnv } from '@huggingface/transformers';
+import { encodeWav as encodeWavBlob } from './audio';
 
 /* -------- Self-hosted model delivery --------
  * We serve the Kokoro ONNX + tokenizer + config from our own origin
@@ -57,7 +64,7 @@ transformersEnv.allowLocalModels = false;
  * We monkey-patch fetch() at module init so any request that matches the
  * HF voice URL pattern gets rewritten to our own origin. The voice files
  * live in public/models/onnx-community/Kokoro-82M-v1.0-ONNX/voices/ and
- * are shipped with the app bundle (~510 KB each, 7 MB total for 14 voices).
+ * are shipped with the app bundle (~510 KB each, 14 MB total for 28 voices).
  *
  * kokoro-js also stores fetched voices in a CacheStorage bucket keyed by
  * the request URL (caches.open("kokoro-voices")) — after the first rewrite
@@ -107,26 +114,47 @@ export interface KokoroVoice {
 }
 
 /**
- * Curated subset of Kokoro's ~28 voices. Ordered so the highest-grade
- * voices (A/A+ on the Kokoro-v1.0 rubric) surface first. Anyone who
- * wants the full roster can swap this list for KokoroTTS's built-in
- * `voices` map — but for a reading app, variety beyond ~14 hurts UX.
+ * All 28 Kokoro-v1.0 voices. Ordered by region/gender, then roughly by
+ * the public Kokoro quality rubric within each group (A-grade voices
+ * surface before lower grades). `tier: 'Premium'` marks voices graded
+ * A-/B+ or above on the reference scorecard — the rest are still fully
+ * supported, just less polished on long reads. All `.bin` embeddings
+ * ship with the repo under public/models/.../voices/ (~510 KB × 28 =
+ * 14 MB) so every voice works offline.
  */
 export const KOKORO_VOICES: KokoroVoice[] = [
+  // --- American female ---------------------------------------------
   { id: 'af_heart',    name: 'Heart',    description: 'US · Warm female (flagship)', tier: 'Premium' },
   { id: 'af_bella',    name: 'Bella',    description: 'US · Expressive female',      tier: 'Premium' },
   { id: 'af_nicole',   name: 'Nicole',   description: 'US · Soft, intimate female' },
+  { id: 'af_aoede',    name: 'Aoede',    description: 'US · Melodic female' },
+  { id: 'af_kore',     name: 'Kore',     description: 'US · Measured female' },
   { id: 'af_sarah',    name: 'Sarah',    description: 'US · Clear neutral female' },
   { id: 'af_nova',     name: 'Nova',     description: 'US · Bright female' },
   { id: 'af_sky',      name: 'Sky',      description: 'US · Calm female' },
+  { id: 'af_alloy',    name: 'Alloy',    description: 'US · Crisp female' },
+  { id: 'af_jessica',  name: 'Jessica',  description: 'US · Conversational female' },
+  { id: 'af_river',    name: 'River',    description: 'US · Steady female' },
+  // --- American male -----------------------------------------------
   { id: 'am_michael',  name: 'Michael',  description: 'US · Natural male',           tier: 'Premium' },
   { id: 'am_puck',     name: 'Puck',     description: 'US · Playful male' },
   { id: 'am_fenrir',   name: 'Fenrir',   description: 'US · Deep male' },
   { id: 'am_onyx',     name: 'Onyx',     description: 'US · Smooth male' },
+  { id: 'am_echo',     name: 'Echo',     description: 'US · Resonant male' },
+  { id: 'am_eric',     name: 'Eric',     description: 'US · Everyday male' },
+  { id: 'am_liam',     name: 'Liam',     description: 'US · Youthful male' },
+  { id: 'am_adam',     name: 'Adam',     description: 'US · Plain male' },
+  { id: 'am_santa',    name: 'Santa',    description: 'US · Jolly older male' },
+  // --- British female ----------------------------------------------
   { id: 'bf_emma',     name: 'Emma',     description: 'UK · Refined female',         tier: 'Premium' },
   { id: 'bf_isabella', name: 'Isabella', description: 'UK · Warm female' },
-  { id: 'bm_george',   name: 'George',   description: 'UK · Authoritative male' },
+  { id: 'bf_alice',    name: 'Alice',    description: 'UK · Polite female' },
+  { id: 'bf_lily',     name: 'Lily',     description: 'UK · Light female' },
+  // --- British male ------------------------------------------------
   { id: 'bm_fable',    name: 'Fable',    description: 'UK · Narrator male',          tier: 'Premium' },
+  { id: 'bm_george',   name: 'George',   description: 'UK · Authoritative male' },
+  { id: 'bm_lewis',    name: 'Lewis',    description: 'UK · Mellow male' },
+  { id: 'bm_daniel',   name: 'Daniel',   description: 'UK · Direct male' },
 ];
 
 export const DEFAULT_VOICE_ID: VoiceId = 'af_heart';
@@ -139,16 +167,114 @@ export const KOKORO_SAMPLE_RATE = 24000;
 
 const MODEL_ID = 'onnx-community/Kokoro-82M-v1.0-ONNX';
 /**
- * Quantization choice:
+ * Quantization choice for the browser fallback only (the server also
+ * runs q8 from the on-disk LFS weights):
  *   fp32: 325 MB — reference quality, impractical on web
- *   q8:    85 MB — near-fp32 quality, our default for generation
+ *   q8:    85 MB — near-fp32 quality, our browser default
  *   q4:    46 MB — smaller, mild prosody loss
  *   q4f16: 52 MB — compromise
- *
- * q8 wins for a laptop-first generator where audio quality is the
- * whole value proposition.
  */
 const DEFAULT_DTYPE: 'fp32' | 'fp16' | 'q8' | 'q4' | 'q4f16' = 'q8';
+
+/* -------- Local server backend ------------------------------------- */
+/**
+ * Endpoint for the Node-side Kokoro server. In dev the Vite server
+ * and the API both run on localhost. On Vercel this host is
+ * unreachable and the probe fails fast, falling back to in-browser
+ * kokoro-js.
+ *
+ * Overridable with VITE_KOKORO_SERVER for non-default setups.
+ */
+const SERVER_BASE: string =
+  (import.meta as any).env?.VITE_KOKORO_SERVER || 'http://localhost:3101';
+
+interface ServerHealth { ready: boolean; voices: string[]; sampleRate: number; dtype: string }
+
+/**
+ * One-shot probe of /api/health. Resolves with the parsed body on a
+ * ready server, or null on any failure (unreachable, non-200, not
+ * ready, timeout). Intentionally silent — the fallback path is
+ * expected on the deployed demo.
+ */
+async function probeLocalServer(timeoutMs = 1500): Promise<ServerHealth | null> {
+  if (typeof fetch === 'undefined') return null;
+  try {
+    const ctl = new AbortController();
+    const t = setTimeout(() => ctl.abort(), timeoutMs);
+    const res = await fetch(`${SERVER_BASE}/api/health`, { signal: ctl.signal });
+    clearTimeout(t);
+    if (!res.ok) return null;
+    const body = (await res.json()) as ServerHealth;
+    return body.ready ? body : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Resolved lazily on first TTSEngine use so startup isn't blocked. A
+ * pending promise means "probe in flight"; null means "probed, not
+ * available — use browser fallback".
+ */
+let serverHealthPromise: Promise<ServerHealth | null> | null = null;
+function getServerHealth(): Promise<ServerHealth | null> {
+  if (!serverHealthPromise) serverHealthPromise = probeLocalServer();
+  return serverHealthPromise;
+}
+
+/**
+ * Parse the /api/stream framed wire format. See server/index.js for
+ * the layout: [u32 sampleRate][(u32 slen)(utf8)(u32 pcmlen)(f32le pcm)]…
+ */
+async function* parseStreamFrames(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+): AsyncGenerator<{ pcm: Float32Array; sampleRate: number; sentence: string }> {
+  let buf = new Uint8Array(0);
+  let sampleRate = 0;
+
+  const ensure = async (n: number): Promise<boolean> => {
+    while (buf.length < n) {
+      const { value, done } = await reader.read();
+      if (done) return false;
+      const merged = new Uint8Array(buf.length + value.length);
+      merged.set(buf, 0);
+      merged.set(value, buf.length);
+      buf = merged;
+    }
+    return true;
+  };
+  const take = (n: number): Uint8Array => {
+    const out = buf.slice(0, n);
+    buf = buf.slice(n);
+    return out;
+  };
+  const readU32 = async (): Promise<number | null> => {
+    if (!(await ensure(4))) return null;
+    const b = take(4);
+    return (b[0] << 24) | (b[1] << 16) | (b[2] << 8) | b[3];
+  };
+
+  const sr = await readU32();
+  if (sr === null) return;
+  sampleRate = sr;
+
+  const decoder = new TextDecoder('utf-8');
+  while (true) {
+    const slen = await readU32();
+    if (slen === null) return;
+    if (!(await ensure(slen))) return;
+    const sentence = decoder.decode(take(slen));
+    const plen = await readU32();
+    if (plen === null) return;
+    if (!(await ensure(plen))) return;
+    const pcmBytes = take(plen);
+    // Copy into a fresh aligned buffer — the slice() result may not be
+    // 4-byte-aligned for Float32Array.
+    const aligned = new ArrayBuffer(pcmBytes.byteLength);
+    new Uint8Array(aligned).set(pcmBytes);
+    yield { pcm: new Float32Array(aligned), sampleRate, sentence };
+  }
+}
 
 /** Prefer WebGPU when available (desktop Chrome/Edge/Arc) — ~5–10× faster. */
 function detectDevice(): 'webgpu' | 'wasm' {
@@ -186,6 +312,11 @@ export class TTSEngine {
   private onProgressCb: ((e: ProgressEvent) => void) | null = null;
   private onStatusCb: ((s: ModelStatus) => void) | null = null;
   private loadPromise: Promise<void> | null = null;
+  /**
+   * Set at loadModel time. When truthy, generate()/stream() route through
+   * the local Node server instead of loading the in-browser ONNX engine.
+   */
+  private serverHealth: ServerHealth | null = null;
 
   static getInstance(): TTSEngine {
     if (!TTSEngine._instance) TTSEngine._instance = new TTSEngine();
@@ -194,6 +325,13 @@ export class TTSEngine {
 
   getStatus(): ModelStatus { return this.status; }
   getCurrentVoiceId(): VoiceId { return this.currentVoiceId; }
+  /**
+   * True when a local Kokoro server answered the health probe. The UI
+   * uses this to decide between the server-side background job queue
+   * (persistent, resumable) and the in-browser blocking synthesis path
+   * (Vercel-style deploys with no backend).
+   */
+  isServerBacked(): boolean { return this.serverHealth != null; }
 
   /**
    * Load Kokoro weights (one-time ~85 MB download). Safe to call
@@ -220,10 +358,25 @@ export class TTSEngine {
 
     if (this.loadPromise) return this.loadPromise;
 
-    this._setStatus('initializing');
-
     this.loadPromise = (async () => {
       try {
+        // Probe the local Node server FIRST, before flipping to the
+        // 'initializing' UI state. If it answers healthy, the model is
+        // already in RAM on the server side — there is nothing to load
+        // in the browser, and surfacing a progress bar would be a lie.
+        const health = await getServerHealth();
+        if (health) {
+          this.serverHealth = health;
+          this.tts = null;
+          this._setStatus('ready');
+          return;
+        }
+
+        // Server unreachable → fall back to in-browser kokoro-js. Only
+        // now do we enter the 'initializing' state, because this path
+        // does involve pulling weights into the browser.
+        this._setStatus('initializing');
+
         const tts = await KokoroTTS.from_pretrained(MODEL_ID, {
           dtype: DEFAULT_DTYPE,
           device: detectDevice(),
@@ -277,11 +430,32 @@ export class TTSEngine {
    * holding a multi-minute Float32Array in RAM all at once.
    */
   async generate(text: string, voiceId?: VoiceId): Promise<Blob> {
-    if (!this.tts || this.status !== 'ready') {
+    if (this.status !== 'ready') {
+      throw new Error('TTS engine is not ready. Call loadModel() first.');
+    }
+    const voice = (voiceId ?? this.currentVoiceId) as string;
+
+    if (this.serverHealth) {
+      // Server returns raw Float32 PCM + sample rate header. Wrap in a
+      // minimal WAV container so the caller (preview playback) can hand
+      // it straight to an <audio> or AudioContext.decodeAudioData.
+      const res = await fetch(`${SERVER_BASE}/api/generate`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text, voice }),
+      });
+      if (!res.ok) throw new Error(`Server /api/generate failed: ${res.status}`);
+      const sampleRate = parseInt(res.headers.get('X-Sample-Rate') || '24000', 10);
+      const buf = await res.arrayBuffer();
+      const pcm = new Float32Array(buf);
+      return encodeWavBlob(pcm, sampleRate);
+    }
+
+    if (!this.tts) {
       throw new Error('TTS engine is not ready. Call loadModel() first.');
     }
     const raw = await this.tts.generate(text, {
-      voice: (voiceId ?? this.currentVoiceId) as any,
+      voice: voice as any,
       speed: 1,
     });
     return raw.toBlob();
@@ -301,11 +475,41 @@ export class TTSEngine {
     voiceId?: VoiceId,
     onCancel?: () => boolean,
   ): AsyncGenerator<{ pcm: Float32Array; sampleRate: number; sentence: string }> {
-    if (!this.tts || this.status !== 'ready') {
+    if (this.status !== 'ready') {
       throw new Error('TTS engine is not ready. Call loadModel() first.');
     }
-    const voice = (voiceId ?? this.currentVoiceId) as any;
-    for await (const { text: sentence, audio } of this.tts.stream(text, { voice, speed: 1 })) {
+    const voice = (voiceId ?? this.currentVoiceId) as string;
+
+    if (this.serverHealth) {
+      const ctl = new AbortController();
+      const res = await fetch(`${SERVER_BASE}/api/stream`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text, voice }),
+        signal: ctl.signal,
+      });
+      if (!res.ok || !res.body) {
+        throw new Error(`Server /api/stream failed: ${res.status}`);
+      }
+      const reader = res.body.getReader();
+      try {
+        for await (const frame of parseStreamFrames(reader)) {
+          if (onCancel?.()) {
+            try { ctl.abort(); } catch { /* ignore */ }
+            break;
+          }
+          yield frame;
+        }
+      } finally {
+        try { reader.releaseLock(); } catch { /* ignore */ }
+      }
+      return;
+    }
+
+    if (!this.tts) {
+      throw new Error('TTS engine is not ready. Call loadModel() first.');
+    }
+    for await (const { text: sentence, audio } of this.tts.stream(text, { voice: voice as any, speed: 1 })) {
       if (onCancel?.()) break;
       yield { pcm: audio.audio, sampleRate: audio.sampling_rate, sentence };
     }

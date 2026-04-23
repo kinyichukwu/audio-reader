@@ -16,6 +16,18 @@ import {
   type ExportProgress,
 } from './export';
 import { downloadBlob } from './audio';
+import {
+  createJob as createTtsJob,
+  cancelJob as cancelTtsJob,
+  pauseJob as pauseTtsJob,
+  resumeJob as resumeTtsJob,
+  deleteJob as deleteTtsJob,
+  downloadJob as downloadTtsJob,
+  listJobs,
+  subscribe as subscribeJobs,
+  resumeAll as resumeAllJobs,
+  type JobRecord,
+} from './jobs';
 import Landing from './Landing';
 
 /* ------------------------------------------------------------------ */
@@ -201,12 +213,64 @@ export default function App() {
   const DECODED_CACHE_MAX = 12;
 
   /* ---------- Full-document download state ---------- */
-  // The primary flow: synthesize the whole PDF to a WAV the user can save
-  // and play in their native audio app. Avoids every mobile-browser audio
-  // pipeline pitfall because playback happens outside our process.
-  const [exporting, setExporting] = useState(false);
-  const [exportProgress, setExportProgress] = useState<ExportProgress | null>(null);
+  // Whole-PDF synthesis is driven by the jobs store (src/jobs.ts):
+  // IndexedDB-backed, SSE-streamed, survives refresh/crash. The UI still
+  // wants a "this tab just clicked Generate" concept so we can mirror the
+  // old inline progress card — we track that via `primaryJobId`, plus a
+  // Set of job ids we've already auto-downloaded so `done` triggers the
+  // browser save exactly once.
+  const [jobsTick, setJobsTick] = useState(0); // bump when store notifies
+  const [primaryJobId, setPrimaryJobId] = useState<string | null>(null);
+  const downloadedRef = useRef<Set<string>>(new Set());
+  // Legacy (in-browser fallback path) export state — only used if we ever
+  // bring back the Vercel/browser-only build. Unused on the local server.
   const exportCancelRef = useRef(false);
+
+  // Subscribe to the jobs store. resumeAll() reconnects any running jobs
+  // that were persisted last session — this is what makes "close tab,
+  // come back later" work without losing progress.
+  useEffect(() => {
+    let mounted = true;
+    const unsub = subscribeJobs(() => { if (mounted) setJobsTick((t) => t + 1); });
+    resumeAllJobs().catch((err) => console.warn('[jobs] resumeAll failed', err));
+    return () => { mounted = false; unsub(); };
+  }, []);
+
+  const jobs = useMemo(() => listJobs(), [jobsTick]);
+  const primaryJob = useMemo(
+    () => (primaryJobId ? jobs.find((j) => j.id === primaryJobId) ?? null : null),
+    [jobs, primaryJobId],
+  );
+
+  // Auto-download when a running job finishes — once per job-id.
+  useEffect(() => {
+    for (const j of jobs) {
+      if (j.status === 'done' && !downloadedRef.current.has(j.id)) {
+        downloadedRef.current.add(j.id);
+        // Fire-and-forget; downloadJob re-opens a transaction to IDB, so
+        // this is safe outside the render loop.
+        downloadTtsJob(j.id).catch((err) => {
+          console.warn('[jobs] downloadJob failed', err);
+        });
+      }
+    }
+  }, [jobs]);
+
+  // `exporting` / `exportProgress` shape kept for the existing ExportAudioCard
+  // so its inline progress UI continues to work unchanged. Derived live from
+  // the primary job rather than a separate state machine.
+  const exporting = primaryJob
+    ? primaryJob.status === 'running' || primaryJob.status === 'paused'
+    : false;
+  const exportProgress: ExportProgress | null = primaryJob
+    ? {
+        done: primaryJob.completedCount,
+        total: primaryJob.totalSentences,
+        fraction: Math.min(1, primaryJob.completedCount / Math.max(1, primaryJob.totalSentences)),
+        currentText: primaryJob.sentences[Math.max(0, primaryJob.completedCount - 1)],
+        audioSeconds: 0, // server doesn't aggregate this; UI shows progress by count.
+      }
+    : null;
 
   const getPlayer = useCallback(() => {
     if (!playerRef.current) playerRef.current = new WebAudioPlayer();
@@ -633,24 +697,65 @@ export default function App() {
    * the file in their native OS audio app (Apple Music, Files, etc.)
    * where audio quality is never compromised by a browser pipeline.
    */
+  /**
+   * Kick off a background synthesis job. The server owns the queue and
+   * worker pool; the client owns IndexedDB persistence and SSE-driven
+   * progress. This call returns as soon as the job record is saved —
+   * the user can close the tab, refresh, or switch documents, and the
+   * job continues server-side and auto-resumes on next boot.
+   *
+   * The browser-only fallback (no server) goes through the legacy
+   * blocking `exportDocumentAudio` path — Vercel deploy scenarios where
+   * there is no Kokoro server to talk to.
+   */
   const handleGenerateAudio = async () => {
-    if (!activeDoc || exporting) return;
-    // Halt any preview playback so we're not double-using the engine.
+    if (!activeDoc) return;
     haltPlayback();
-    setExporting(true);
     exportCancelRef.current = false;
-    setExportProgress({ done: 0, total: activeDoc.totalSentences, fraction: 0, audioSeconds: 0 });
 
+    // Use the server job-queue if the TTS engine detected a local server
+    // (its `serverHealth` flag flipped true during loadModel). Otherwise
+    // fall back to the in-process synthesis.
+    const engine = TTSEngine.getInstance();
+    // Server health was probed during loadModel. If that never happened
+    // yet (e.g. user clicked Generate before any preview play) give it a
+    // quick kick so isServerBacked() has a chance to be true.
+    if (engine.getStatus() === 'idle') {
+      try { await engine.loadModel(settings.voice as any); } catch {}
+    }
+    const hasServer = engine.isServerBacked();
+
+    if (hasServer) {
+      try {
+        const text = activeDoc.textChunks.join(' ').replace(/\s+/g, ' ').trim();
+        const job = await createTtsJob({
+          text,
+          voice: settings.voice,
+          title: activeDoc.name,
+          pdfName: activeDoc.name,
+        });
+        setPrimaryJobId(job.id);
+      } catch (err) {
+        console.error('[jobs] create failed', err);
+        alert(
+          err instanceof Error
+            ? `Couldn't start audio job: ${err.message}`
+            : 'Couldn\'t start audio job.',
+        );
+      }
+      return;
+    }
+
+    // --- Legacy browser-only path (no local server). Blocking export. ---
+    const localExportProgress = (_p: ExportProgress) => { /* no-op: UI now reads from jobs */ };
     try {
-      // Make sure the Kokoro weights are loaded. First-time: ~85 MB fetch.
       await ensureVoiceReady();
       if (exportCancelRef.current) return;
-
       const result = await exportDocumentAudio({
         textChunks: activeDoc.textChunks,
         pdfName: activeDoc.name,
         voiceId: settings.voice,
-        onProgress: setExportProgress,
+        onProgress: localExportProgress,
         isCancelled: () => exportCancelRef.current,
       });
       downloadBlob(result.blob, result.filename);
@@ -659,17 +764,21 @@ export default function App() {
       alert(
         err instanceof Error
           ? `Audio generation failed: ${err.message}`
-          : 'Audio generation failed.'
+          : 'Audio generation failed.',
       );
     } finally {
-      setExporting(false);
-      setExportProgress(null);
       exportCancelRef.current = false;
     }
   };
 
   const handleCancelExport = () => {
     exportCancelRef.current = true;
+    if (primaryJobId) {
+      cancelTtsJob(primaryJobId).catch((err) =>
+        console.warn('[jobs] cancel failed', err),
+      );
+      setPrimaryJobId(null);
+    }
   };
 
   /* -------- derived view props -------- */
@@ -868,6 +977,139 @@ export default function App() {
 }
 
 /* ==================================================================== */
+/* JobsPanel — persistent background-synthesis queue                     */
+/* ==================================================================== */
+/**
+ * Shows every job in the store, running or finished, with pause / resume /
+ * download / delete actions. Self-subscribes to the jobs store — it's
+ * trivially re-render-safe and avoids prop drilling across four view
+ * components. One of the two things the user sees as "the app is still
+ * working even if I close this tab."
+ */
+const JobsPanel: React.FC<{ compact?: boolean }> = ({ compact = false }) => {
+  const [, force] = useState(0);
+  useEffect(() => subscribeJobs(() => force((t) => t + 1)), []);
+  const jobs = listJobs();
+  if (jobs.length === 0) return null;
+
+  return (
+    <div>
+      <div className="flex items-center justify-between mb-3">
+        <h3 className="font-headline font-semibold text-lg">
+          Audio Jobs
+          <span className="ml-2 text-xs font-label text-on-surface-variant">
+            {jobs.filter((j) => j.status === 'running').length} running
+          </span>
+        </h3>
+        <span className="text-[11px] font-label text-on-surface-variant">
+          Saved to this device — survives refresh
+        </span>
+      </div>
+      <div className="space-y-2">
+        {jobs.map((j) => (
+          <JobRow key={j.id} job={j} compact={compact} />
+        ))}
+      </div>
+    </div>
+  );
+};
+
+const JobRow: React.FC<{ job: JobRecord; compact?: boolean }> = ({ job }) => {
+  const pct = Math.round(
+    (job.completedCount / Math.max(1, job.totalSentences)) * 100,
+  );
+  const statusColor: Record<typeof job.status, string> = {
+    running: 'text-secondary',
+    paused: 'text-on-surface-variant',
+    done: 'text-primary',
+    error: 'text-error',
+    cancelled: 'text-on-surface-variant',
+    interrupted: 'text-error',
+  } as const;
+  const statusLabel: Record<typeof job.status, string> = {
+    running: 'Rendering',
+    paused: 'Paused',
+    done: 'Ready',
+    error: 'Failed',
+    cancelled: 'Cancelled',
+    interrupted: 'Server stopped',
+  } as const;
+
+  return (
+    <div className="rounded-2xl bg-surface-container-lowest p-4 shadow-ambient">
+      <div className="flex items-start justify-between gap-3">
+        <div className="min-w-0 flex-1">
+          <div className="font-label text-sm font-semibold truncate">{job.title}</div>
+          <div className="mt-0.5 text-[11px] font-label text-on-surface-variant flex gap-3">
+            <span className={statusColor[job.status]}>{statusLabel[job.status]}</span>
+            <span>{job.completedCount} / {job.totalSentences} sentences</span>
+            <span>{job.voice}</span>
+          </div>
+        </div>
+        <div className="flex gap-1 shrink-0">
+          {job.status === 'running' && (
+            <button
+              title="Pause (keeps what's synthesized so far)"
+              onClick={() => pauseTtsJob(job.id).catch(() => {})}
+              className="w-8 h-8 rounded-full bg-surface-container-high flex items-center justify-center hover:bg-surface-container transition-colors"
+            >
+              <Icon name="pause" className="text-[16px]" />
+            </button>
+          )}
+          {(job.status === 'paused' || job.status === 'interrupted') && (
+            <button
+              title={job.status === 'interrupted' ? 'Restart from the beginning' : 'Resume'}
+              onClick={() => resumeTtsJob(job.id).catch((err) =>
+                alert(`Couldn't resume: ${err.message}`),
+              )}
+              className="w-8 h-8 rounded-full bg-surface-container-high flex items-center justify-center hover:bg-surface-container transition-colors"
+            >
+              <Icon name={job.status === 'interrupted' ? 'restart_alt' : 'play_arrow'} className="text-[16px]" />
+            </button>
+          )}
+          {job.status === 'done' && (
+            <button
+              title="Download WAV"
+              onClick={() => downloadTtsJob(job.id).catch((err) =>
+                alert(`Download failed: ${err.message}`),
+              )}
+              className="w-8 h-8 rounded-full bg-primary text-on-primary flex items-center justify-center hover:scale-[.96] transition-transform"
+            >
+              <Icon name="download" className="text-[16px]" />
+            </button>
+          )}
+          <button
+            title="Delete job + audio from this device"
+            onClick={() => {
+              if (job.status === 'running' || job.status === 'paused') {
+                if (!confirm('Cancel and delete this job? Any audio generated so far will be removed from this device.')) return;
+              }
+              deleteTtsJob(job.id).catch(() => {});
+            }}
+            className="w-8 h-8 rounded-full bg-surface-container-high flex items-center justify-center hover:bg-error-container transition-colors"
+          >
+            <Icon name="delete_outline" className="text-[16px]" />
+          </button>
+        </div>
+      </div>
+      {(job.status === 'running' || job.status === 'paused' || job.status === 'done') && (
+        <div className="mt-3 h-1.5 bg-surface-container-highest rounded-full overflow-hidden">
+          <div
+            className={`h-full rounded-full transition-all ${job.status === 'done' ? 'bg-primary' : 'bg-secondary'}`}
+            style={{ width: `${pct}%` }}
+          />
+        </div>
+      )}
+      {job.failedCount > 0 && (
+        <div className="mt-2 text-[11px] font-label text-error">
+          {job.failedCount} sentence{job.failedCount === 1 ? '' : 's'} failed — download will skip them.
+        </div>
+      )}
+    </div>
+  );
+};
+
+/* ==================================================================== */
 /* Model Status Banner                                                   */
 /* ==================================================================== */
 /* --------------------------------------------------------------------- */
@@ -935,16 +1177,18 @@ const ExportAudioCard: React.FC<{
         </span>
       </div>
       <p className="text-xs text-on-surface-variant mt-2 leading-relaxed">
-        Generate a WAV audio file of this document and save it locally.
-        Play it in your phone's music app, AirPods, or any device — no
-        browser needed, no streaming quirks.
+        Queue the whole PDF for background synthesis. Five workers
+        render sentences in parallel and each one is saved to this
+        device as it finishes, so you can close the tab, refresh, or
+        come back tomorrow — the job resumes automatically and
+        downloads as a single WAV when it's done.
       </p>
       <button
         onClick={onGenerate}
         className="mt-4 w-full py-2.5 rounded-full bg-primary text-on-primary font-label text-sm font-semibold flex items-center justify-center gap-2 hover:scale-[.98] transition-transform"
       >
-        <Icon name="download" className="text-[18px]" />
-        Generate Audio File
+        <Icon name="queue_music" className="text-[18px]" />
+        Start audio job
       </button>
     </div>
   );
@@ -1310,6 +1554,11 @@ const DashboardView: React.FC<{
             </button>
           </div>
         </div>
+
+        {/* Audio jobs — persistent background queue. Empty-render's null
+            if no jobs have ever been started, so this costs nothing on a
+            fresh install. */}
+        <JobsPanel />
 
         {/* Recent curations */}
         <div>
@@ -1838,6 +2087,10 @@ const ReaderView: React.FC<{
             onCancel={onCancelExport}
             totalSentences={activeDoc.totalSentences}
           />
+
+          {/* Desktop reader: active + queued jobs visible alongside the
+              CTA so the user can keep an eye on the queue while reading. */}
+          <JobsPanel compact />
 
           <div className="bg-surface-container-low rounded-2xl p-5">
             <div className="flex items-center gap-2">

@@ -109,4 +109,11 @@ export default defineConfig({
   // No cross-origin-isolation headers — they block Google Fonts' icon files
   // and WebGPU works fine without them. WASM falls back to single-threaded,
   // which is still fast enough in practice for sentence-sized TTS.
+  //
+  // Non-default port: the user commonly has 5173 in use. 5174 keeps us
+  // out of their way. Override with `vite --port NNNN` if needed.
+  server: {
+    port: 5174,
+    strictPort: false,
+  },
 })

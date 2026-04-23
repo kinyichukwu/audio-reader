@@ -1,0 +1,691 @@
+/**
+ * src/jobs.ts — persistent background TTS job manager.
+ *
+ * Design at a glance
+ * ------------------
+ * A "job" is a whole-document synthesis run (PDF → WAV). IndexedDB is
+ * the source of truth: everything the user started lives there, along
+ * with the per-sentence PCM as it streams in from the server. The tab
+ * can close, refresh, or crash — on next boot the store rehydrates and
+ * any still-running jobs reconnect to the server's SSE feed and finish.
+ *
+ * Data model (IDB database `aa-jobs`)
+ * -----------------------------------
+ *   Store `jobs`       keyPath: id
+ *     { id, serverJobId, title, voice, sentences[], sampleRate,
+ *       totalSentences, completedCount, failedCount,
+ *       status: 'running'|'paused'|'done'|'error'|'cancelled'|'interrupted',
+ *       createdAt, finishedAt }
+ *
+ *   Store `pcm`        keyPath: [jobId, idx]
+ *     { jobId, idx, pcm: ArrayBuffer }      — raw Float32 little-endian
+ *
+ * Why IndexedDB and not localStorage: localStorage has a 5 MB quota
+ * shared across the origin and synchronous access. Our per-sentence
+ * PCM is ~500 KB; a 300-sentence book is 150 MB. That only fits in IDB.
+ *
+ * Responsibilities
+ * ----------------
+ *   • createJob(opts)       — POST /api/jobs, persist, start driver.
+ *   • resumeAll()           — on boot: rehydrate + reconnect active jobs.
+ *   • pauseJob(id) / resumeJob(id) / cancelJob(id) / deleteJob(id)
+ *   • assembleWav(id)       — stitch all PCM from IDB into a WAV Blob.
+ *   • subscribe(cb)         — React hook callers get store snapshots.
+ *
+ * The server's per-sentence PCM is ephemeral (freed once all indices
+ * have been drained). We fetch and write to IDB as progress events
+ * arrive, so by the time a job reaches `done` all audio is already on
+ * the client's disk. If the user refreshes mid-job and the server has
+ * since finished, we back-fill by GET'ing every missing index (they're
+ * still in server RAM because nothing has drained them yet).
+ *
+ * If the server has restarted and lost the job (GET returns 404), we
+ * mark it 'interrupted' and surface a "Resume" action that re-creates
+ * the job from the stored text — picking up from sentence 0 again.
+ * We could skip already-completed sentences, but mixing PCM from two
+ * different kokoro runs risks subtle prosody discontinuities, and the
+ * happy path (server stays up) is by far the common case.
+ */
+
+import { concatPcm, encodeWav, downloadBlob, filenameFromPdfName } from './audio';
+
+/* ------------------------------------------------------------------ */
+/* Types                                                               */
+/* ------------------------------------------------------------------ */
+
+export type JobStatus =
+  | 'running'       // actively synthesizing
+  | 'paused'        // client stopped listening; server may still be running
+  | 'done'          // all sentences completed (possibly some failures)
+  | 'error'         // every sentence failed, or fatal error
+  | 'cancelled'     // user deleted mid-flight
+  | 'interrupted'   // server lost the job (restart) while client was away
+  ;
+
+export interface JobRecord {
+  /** Stable client-side id; also used as the IDB key. */
+  id: string;
+  /** Server's jobId. May differ if the job was re-created after 'interrupted'. */
+  serverJobId: string;
+  /** User-visible title (the PDF filename stem). */
+  title: string;
+  /** Voice id the job was started with. */
+  voice: string;
+  /** Full per-sentence text in document order. */
+  sentences: string[];
+  /** Full raw text (joined, cleaned). Kept so we can re-start on interrupt. */
+  text: string;
+  sampleRate: number;
+  totalSentences: number;
+  completedCount: number;
+  failedCount: number;
+  status: JobStatus;
+  /** ms epoch. */
+  createdAt: number;
+  /** ms epoch; null until terminal. */
+  finishedAt: number | null;
+  /** Original PDF filename — used to suggest a download filename. */
+  pdfName: string;
+}
+
+export interface CreateJobOpts {
+  text: string;
+  voice: string;
+  title: string;
+  pdfName: string;
+}
+
+/* ------------------------------------------------------------------ */
+/* Config                                                              */
+/* ------------------------------------------------------------------ */
+
+const SERVER_BASE: string =
+  (import.meta as any).env?.VITE_KOKORO_SERVER || 'http://localhost:3101';
+
+const DB_NAME = 'aa-jobs';
+const DB_VERSION = 1;
+const STORE_JOBS = 'jobs';
+const STORE_PCM = 'pcm';
+
+/* ------------------------------------------------------------------ */
+/* IndexedDB primitives                                                 */
+/* ------------------------------------------------------------------ */
+
+let dbPromise: Promise<IDBDatabase> | null = null;
+
+function openDB(): Promise<IDBDatabase> {
+  if (dbPromise) return dbPromise;
+  dbPromise = new Promise((resolve, reject) => {
+    const req = indexedDB.open(DB_NAME, DB_VERSION);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains(STORE_JOBS)) {
+        db.createObjectStore(STORE_JOBS, { keyPath: 'id' });
+      }
+      if (!db.objectStoreNames.contains(STORE_PCM)) {
+        // Composite key so we can .get([jobId, idx]) and range-delete a job.
+        db.createObjectStore(STORE_PCM, { keyPath: ['jobId', 'idx'] });
+      }
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+  return dbPromise;
+}
+
+function idbTx<T>(
+  stores: string | string[],
+  mode: IDBTransactionMode,
+  fn: (tx: IDBTransaction) => Promise<T> | T,
+): Promise<T> {
+  return openDB().then((db) => new Promise<T>((resolve, reject) => {
+    const tx = db.transaction(stores, mode);
+    let result: T;
+    tx.oncomplete = () => resolve(result);
+    tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error);
+    Promise.resolve(fn(tx)).then((r) => { result = r as T; }).catch(reject);
+  }));
+}
+
+function req<T>(r: IDBRequest<T>): Promise<T> {
+  return new Promise((resolve, reject) => {
+    r.onsuccess = () => resolve(r.result);
+    r.onerror = () => reject(r.error);
+  });
+}
+
+async function putJob(job: JobRecord): Promise<void> {
+  await idbTx(STORE_JOBS, 'readwrite', (tx) => {
+    tx.objectStore(STORE_JOBS).put(job);
+  });
+}
+
+async function getJob(id: string): Promise<JobRecord | undefined> {
+  return idbTx(STORE_JOBS, 'readonly', (tx) =>
+    req<JobRecord | undefined>(tx.objectStore(STORE_JOBS).get(id) as any),
+  );
+}
+
+async function allJobs(): Promise<JobRecord[]> {
+  return idbTx(STORE_JOBS, 'readonly', (tx) =>
+    req<JobRecord[]>(tx.objectStore(STORE_JOBS).getAll() as any),
+  );
+}
+
+async function deleteJobRecord(id: string): Promise<void> {
+  await idbTx([STORE_JOBS, STORE_PCM], 'readwrite', async (tx) => {
+    tx.objectStore(STORE_JOBS).delete(id);
+    // Delete every PCM row belonging to this job.
+    const pcm = tx.objectStore(STORE_PCM);
+    const range = IDBKeyRange.bound([id, -Infinity], [id, Infinity]);
+    await new Promise<void>((resolve, reject) => {
+      const cur = pcm.openCursor(range);
+      cur.onsuccess = () => {
+        const c = cur.result;
+        if (!c) { resolve(); return; }
+        c.delete();
+        c.continue();
+      };
+      cur.onerror = () => reject(cur.error);
+    });
+  });
+}
+
+async function putPcm(jobId: string, idx: number, pcm: ArrayBuffer): Promise<void> {
+  await idbTx(STORE_PCM, 'readwrite', (tx) => {
+    tx.objectStore(STORE_PCM).put({ jobId, idx, pcm });
+  });
+}
+
+async function hasPcm(jobId: string, idx: number): Promise<boolean> {
+  const hit = await idbTx(STORE_PCM, 'readonly', (tx) =>
+    req(tx.objectStore(STORE_PCM).getKey([jobId, idx]) as any),
+  );
+  return !!hit;
+}
+
+async function getAllPcm(jobId: string): Promise<Float32Array[]> {
+  return idbTx(STORE_PCM, 'readonly', (tx) => {
+    const store = tx.objectStore(STORE_PCM);
+    return new Promise<Float32Array[]>((resolve, reject) => {
+      const range = IDBKeyRange.bound([jobId, -Infinity], [jobId, Infinity]);
+      const out: Array<{ idx: number; buf: ArrayBuffer }> = [];
+      const cur = store.openCursor(range);
+      cur.onsuccess = () => {
+        const c = cur.result;
+        if (!c) {
+          out.sort((a, b) => a.idx - b.idx);
+          // Copy into a fresh aligned buffer so slicing results yield valid Float32.
+          resolve(out.map(({ buf }) => {
+            const aligned = new ArrayBuffer(buf.byteLength);
+            new Uint8Array(aligned).set(new Uint8Array(buf));
+            return new Float32Array(aligned);
+          }));
+          return;
+        }
+        const v = c.value as { idx: number; pcm: ArrayBuffer };
+        out.push({ idx: v.idx, buf: v.pcm });
+        c.continue();
+      };
+      cur.onerror = () => reject(cur.error);
+    });
+  });
+}
+
+/* ------------------------------------------------------------------ */
+/* In-memory store + event bus                                          */
+/* ------------------------------------------------------------------ */
+
+type Listener = () => void;
+const listeners = new Set<Listener>();
+const cache = new Map<string, JobRecord>();
+
+/** Per-job runtime state — never persisted. */
+interface JobRuntime {
+  eventSource: EventSource | null;
+  /** Sentence indices we've dispatched a PCM GET for (in-flight or saved). */
+  inflight: Set<number>;
+  /** True if the user paused: suppress dispatch + close SSE. */
+  paused: boolean;
+}
+const runtime = new Map<string, JobRuntime>();
+
+function ensureRuntime(id: string): JobRuntime {
+  let r = runtime.get(id);
+  if (!r) {
+    r = { eventSource: null, inflight: new Set(), paused: false };
+    runtime.set(id, r);
+  }
+  return r;
+}
+
+function notify() {
+  for (const cb of listeners) { try { cb(); } catch {} }
+}
+
+/** Subscribe to any-job-changed. Returns unsubscribe. */
+export function subscribe(cb: Listener): () => void {
+  listeners.add(cb);
+  return () => { listeners.delete(cb); };
+}
+
+/** Snapshot of all jobs (most-recent first). Stable reference between notify()s. */
+export function listJobs(): JobRecord[] {
+  return Array.from(cache.values()).sort((a, b) => b.createdAt - a.createdAt);
+}
+
+export function getJobSnapshot(id: string): JobRecord | undefined {
+  return cache.get(id);
+}
+
+async function saveAndNotify(job: JobRecord): Promise<void> {
+  cache.set(job.id, job);
+  await putJob(job);
+  notify();
+}
+
+/* ------------------------------------------------------------------ */
+/* Driver — fetch PCM + listen to SSE                                   */
+/* ------------------------------------------------------------------ */
+
+/** Fetch a single sentence's PCM and write it to IDB. Idempotent. */
+async function fetchAndStorePcm(job: JobRecord, idx: number): Promise<boolean> {
+  const rt = ensureRuntime(job.id);
+  if (rt.inflight.has(idx)) return false;
+  if (await hasPcm(job.id, idx)) return false;
+  rt.inflight.add(idx);
+  try {
+    const res = await fetch(
+      `${SERVER_BASE}/api/jobs/${job.serverJobId}/pcm/${idx}`,
+    );
+    if (res.status === 503) {
+      // Still pending on server — just drop; SSE will re-notify when it's ready.
+      return false;
+    }
+    if (res.status === 404 || res.status === 410) {
+      // Server forgot the job or freed the PCM. For 404 during an active
+      // fetch, flag as interrupted (handled above too); for 410 we've
+      // already drained and this was a duplicate request.
+      if (res.status === 404) {
+        await markInterrupted(job.id);
+      }
+      return false;
+    }
+    if (!res.ok) {
+      console.warn(`[jobs] pcm fetch ${job.id}/${idx} → ${res.status}`);
+      return false;
+    }
+    const buf = await res.arrayBuffer();
+    await putPcm(job.id, idx, buf);
+    return true;
+  } catch (err) {
+    console.warn(`[jobs] pcm fetch ${job.id}/${idx} failed`, err);
+    return false;
+  } finally {
+    rt.inflight.delete(idx);
+  }
+}
+
+/** Open the SSE stream for a job and wire handlers. */
+function openEventStream(job: JobRecord): void {
+  const rt = ensureRuntime(job.id);
+  if (rt.eventSource) return; // already connected
+  if (rt.paused) return;
+
+  const url = `${SERVER_BASE}/api/jobs/${job.serverJobId}/events`;
+  const es = new EventSource(url);
+  rt.eventSource = es;
+
+  const onSnapshot = async (ev: MessageEvent) => {
+    // Back-fill: any index the server says is ready and we don't have.
+    try {
+      const data = JSON.parse(ev.data) as {
+        ready: boolean[];
+        completed: number;
+        failed: number;
+        total: number;
+        status: JobStatus;
+      };
+      // Update counters immediately so UI reflects the truth on reconnect.
+      const current = cache.get(job.id);
+      if (current) {
+        const updated = { ...current, completedCount: data.completed, failedCount: data.failed };
+        await saveAndNotify(updated);
+      }
+      // Dispatch back-fill fetches in parallel, bounded implicitly by the
+      // browser's per-origin connection cap (~6 for HTTP/1.1, higher for H2).
+      for (let i = 0; i < data.ready.length; i++) {
+        if (data.ready[i]) fetchAndStorePcm(cache.get(job.id)!, i).then((stored) => {
+          if (stored) onPcmArrived(job.id);
+        });
+      }
+    } catch (err) {
+      console.warn('[jobs] snapshot parse failed', err);
+    }
+  };
+
+  const onProgress = async (ev: MessageEvent) => {
+    try {
+      const data = JSON.parse(ev.data) as {
+        idx: number;
+        completed: number;
+        failed: number;
+        total: number;
+        error?: string;
+      };
+      const current = cache.get(job.id);
+      if (!current) return;
+      const updated: JobRecord = {
+        ...current,
+        completedCount: data.completed,
+        failedCount: data.failed,
+      };
+      await saveAndNotify(updated);
+      if (!data.error) {
+        const stored = await fetchAndStorePcm(updated, data.idx);
+        if (stored) onPcmArrived(job.id);
+      }
+    } catch (err) {
+      console.warn('[jobs] progress parse failed', err);
+    }
+  };
+
+  const onDone = async (ev: MessageEvent) => {
+    try {
+      const data = JSON.parse(ev.data) as {
+        completed: number;
+        failed: number;
+        total: number;
+        status?: JobStatus;
+      };
+      const current = cache.get(job.id);
+      if (!current) return;
+      // Final sweep: fetch anything still missing (race between progress
+      // and done events on fast machines).
+      await sweepMissing(current);
+      const after = cache.get(job.id)!;
+      const status: JobStatus = data.status
+        ?? (after.failedCount > 0 && after.completedCount === 0 ? 'error' : 'done');
+      await saveAndNotify({
+        ...after,
+        status,
+        completedCount: data.completed,
+        failedCount: data.failed,
+        finishedAt: Date.now(),
+      });
+    } finally {
+      closeEventStream(job.id);
+    }
+  };
+
+  es.addEventListener('snapshot', onSnapshot as any);
+  es.addEventListener('progress', onProgress as any);
+  es.addEventListener('done', onDone as any);
+
+  es.onerror = () => {
+    // EventSource auto-reconnects unless we close it. If the job has
+    // actually vanished, a subsequent GET will 404 and we'll promote it
+    // to 'interrupted'. Do a gentle probe.
+    probeServer(job.id).catch(() => {});
+  };
+}
+
+function closeEventStream(id: string): void {
+  const rt = runtime.get(id);
+  if (!rt) return;
+  if (rt.eventSource) {
+    try { rt.eventSource.close(); } catch {}
+    rt.eventSource = null;
+  }
+}
+
+/** Check if the server still knows about the job. If 404 → interrupted. */
+async function probeServer(id: string): Promise<void> {
+  const job = cache.get(id);
+  if (!job) return;
+  try {
+    const res = await fetch(`${SERVER_BASE}/api/jobs/${job.serverJobId}`);
+    if (res.status === 404) await markInterrupted(id);
+  } catch {
+    // network blip — EventSource will reconnect on its own
+  }
+}
+
+async function markInterrupted(id: string): Promise<void> {
+  const job = cache.get(id);
+  if (!job) return;
+  if (job.status === 'done' || job.status === 'cancelled') return;
+  closeEventStream(id);
+  await saveAndNotify({ ...job, status: 'interrupted' });
+}
+
+/** Fetch everything ready on the server that we don't have yet. */
+async function sweepMissing(job: JobRecord): Promise<void> {
+  try {
+    const res = await fetch(`${SERVER_BASE}/api/jobs/${job.serverJobId}`);
+    if (!res.ok) return;
+    const data = await res.json() as { ready: boolean[] };
+    const tasks: Promise<boolean>[] = [];
+    for (let i = 0; i < data.ready.length; i++) {
+      if (data.ready[i]) tasks.push(fetchAndStorePcm(job, i));
+    }
+    await Promise.all(tasks);
+    onPcmArrived(job.id);
+  } catch (err) {
+    console.warn('[jobs] sweepMissing failed', err);
+  }
+}
+
+/** Called each time a PCM row lands in IDB. Forwards to subscribers. */
+function onPcmArrived(_id: string): void {
+  // No per-index counter (that lives in the server's progress events);
+  // we just nudge listeners so the UI re-renders with the latest IDB row.
+  notify();
+}
+
+/* ------------------------------------------------------------------ */
+/* Public API                                                           */
+/* ------------------------------------------------------------------ */
+
+/**
+ * POST /api/jobs on the server, persist the record locally, open the
+ * SSE stream, and start pulling PCM. Resolves once the record is saved
+ * (not when synthesis finishes — the caller drives that via subscribe).
+ */
+export async function createJob(opts: CreateJobOpts): Promise<JobRecord> {
+  const res = await fetch(`${SERVER_BASE}/api/jobs`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ text: opts.text, voice: opts.voice, title: opts.title }),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.error || `Failed to create job: ${res.status}`);
+  }
+  const data = await res.json() as {
+    jobId: string;
+    voice: string;
+    title: string;
+    totalSentences: number;
+    sentences: string[];
+    sampleRate: number;
+    createdAt: number;
+  };
+  const now = Date.now();
+  const id = `${now}-${data.jobId}`;
+  const job: JobRecord = {
+    id,
+    serverJobId: data.jobId,
+    title: data.title,
+    voice: data.voice,
+    sentences: data.sentences,
+    text: opts.text,
+    sampleRate: data.sampleRate,
+    totalSentences: data.totalSentences,
+    completedCount: 0,
+    failedCount: 0,
+    status: 'running',
+    createdAt: now,
+    finishedAt: null,
+    pdfName: opts.pdfName,
+  };
+  await saveAndNotify(job);
+  openEventStream(job);
+  return job;
+}
+
+/**
+ * Load every persisted job into memory and (re)connect any that were
+ * running when the tab last closed. Called once at app boot.
+ */
+export async function resumeAll(): Promise<void> {
+  const all = await allJobs();
+  for (const j of all) cache.set(j.id, j);
+  notify();
+
+  // Reconnect running jobs. If the server doesn't know about them we
+  // flip to 'interrupted'; the user can explicitly restart.
+  for (const j of all) {
+    if (j.status === 'running' || j.status === 'paused') {
+      // Even paused jobs get a quick probe so we surface 'interrupted'
+      // without forcing the user to resume-and-discover.
+      try {
+        const res = await fetch(`${SERVER_BASE}/api/jobs/${j.serverJobId}`);
+        if (res.status === 404) {
+          await markInterrupted(j.id);
+          continue;
+        }
+      } catch {
+        // server unreachable; don't mark interrupted (could just be
+        // offline), leave as-is and try again next boot
+        continue;
+      }
+      if (j.status === 'running') openEventStream(j);
+    }
+  }
+}
+
+export async function pauseJob(id: string): Promise<void> {
+  const job = cache.get(id);
+  if (!job || job.status !== 'running') return;
+  const rt = ensureRuntime(id);
+  rt.paused = true;
+  closeEventStream(id);
+  await saveAndNotify({ ...job, status: 'paused' });
+}
+
+export async function resumeJob(id: string): Promise<void> {
+  const job = cache.get(id);
+  if (!job) return;
+  if (job.status !== 'paused' && job.status !== 'interrupted') return;
+
+  if (job.status === 'interrupted') {
+    // Re-create server-side from stored text. Server issues a new jobId.
+    // Existing PCM in IDB is discarded because we don't trust cross-run
+    // style-embedding continuity.
+    await idbTx(STORE_PCM, 'readwrite', async (tx) => {
+      const range = IDBKeyRange.bound([id, -Infinity], [id, Infinity]);
+      await new Promise<void>((resolve, reject) => {
+        const cur = tx.objectStore(STORE_PCM).openCursor(range);
+        cur.onsuccess = () => {
+          const c = cur.result;
+          if (!c) { resolve(); return; }
+          c.delete();
+          c.continue();
+        };
+        cur.onerror = () => reject(cur.error);
+      });
+    });
+    const res = await fetch(`${SERVER_BASE}/api/jobs`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text: job.text, voice: job.voice, title: job.title }),
+    });
+    if (!res.ok) throw new Error('Failed to restart job on server.');
+    const data = await res.json() as { jobId: string; totalSentences: number; sampleRate: number };
+    await saveAndNotify({
+      ...job,
+      serverJobId: data.jobId,
+      status: 'running',
+      completedCount: 0,
+      failedCount: 0,
+      totalSentences: data.totalSentences,
+      sampleRate: data.sampleRate,
+      createdAt: Date.now(),
+      finishedAt: null,
+    });
+    const rt = ensureRuntime(id);
+    rt.paused = false;
+    rt.inflight.clear();
+    openEventStream(cache.get(id)!);
+    return;
+  }
+
+  // Plain paused → resume.
+  const rt = ensureRuntime(id);
+  rt.paused = false;
+  await saveAndNotify({ ...job, status: 'running' });
+  openEventStream(cache.get(id)!);
+}
+
+/** Cancel server-side, wipe local PCM, mark status. */
+export async function cancelJob(id: string): Promise<void> {
+  const job = cache.get(id);
+  if (!job) return;
+  closeEventStream(id);
+  if (job.status === 'running' || job.status === 'paused') {
+    try {
+      await fetch(`${SERVER_BASE}/api/jobs/${job.serverJobId}`, { method: 'DELETE' });
+    } catch { /* ignore — client state of truth is what matters */ }
+  }
+  await saveAndNotify({ ...job, status: 'cancelled', finishedAt: Date.now() });
+}
+
+/** Fully remove a job + its PCM from the device. */
+export async function deleteJob(id: string): Promise<void> {
+  await cancelJob(id);
+  closeEventStream(id);
+  runtime.delete(id);
+  cache.delete(id);
+  await deleteJobRecord(id);
+  notify();
+}
+
+/**
+ * Stitch every stored PCM chunk for a job into a WAV Blob and trigger
+ * a browser download. Safe to call multiple times — the PCM lives in
+ * IDB until the user deletes the job.
+ */
+export async function downloadJob(id: string, sentenceGapMs = 150): Promise<void> {
+  const job = cache.get(id);
+  if (!job) throw new Error('job not found');
+  const pcms = await getAllPcm(id);
+  if (pcms.length === 0) throw new Error('No audio stored for this job yet.');
+  const combined = concatPcm(pcms, job.sampleRate, sentenceGapMs);
+  const blob = encodeWav(combined, job.sampleRate);
+  downloadBlob(blob, filenameFromPdfName(job.pdfName, '.wav'));
+}
+
+/**
+ * Assemble a WAV Blob without triggering download. Useful for preview
+ * playback of a completed job.
+ */
+export async function assembleWav(id: string, sentenceGapMs = 150): Promise<Blob> {
+  const job = cache.get(id);
+  if (!job) throw new Error('job not found');
+  const pcms = await getAllPcm(id);
+  if (pcms.length === 0) throw new Error('No audio stored.');
+  const combined = concatPcm(pcms, job.sampleRate, sentenceGapMs);
+  return encodeWav(combined, job.sampleRate);
+}
+
+/** Count of PCM rows stored for a job — used by UI to show "audio on disk". */
+export async function storedPcmCount(id: string): Promise<number> {
+  return idbTx(STORE_PCM, 'readonly', (tx) => new Promise<number>((resolve, reject) => {
+    const range = IDBKeyRange.bound([id, -Infinity], [id, Infinity]);
+    const r = tx.objectStore(STORE_PCM).count(range);
+    r.onsuccess = () => resolve(r.result);
+    r.onerror = () => reject(r.error);
+  }));
+}

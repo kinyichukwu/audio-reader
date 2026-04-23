@@ -38,18 +38,19 @@ const REPO_URL = 'https://github.com/your-org/auditory-architect';
 
 const CLONE_STEPS: Array<{ label: string; command: string; note?: string }> = [
   {
-    label: 'Clone the repository',
-    command: `git clone ${REPO_URL}.git\ncd auditory-architect`,
+    label: 'Clone the repository (with model weights)',
+    command: `git lfs install\ngit clone ${REPO_URL}.git\ncd auditory-architect`,
+    note: 'The Kokoro weights (~100 MB) are stored in Git LFS, so `git lfs install` must run before clone to pull them inline. If you already cloned without LFS, run `git lfs pull` inside the repo.',
   },
   {
     label: 'Install dependencies',
     command: 'npm install',
-    note: 'Pulls React, Vite, pdf.js, kokoro-js, and transformers.js/onnxruntime-web. Roughly 650 MB in node_modules — transformers.js is the bulk of that.',
+    note: 'Installs the web deps and the Node TTS backend (via a postinstall step). ~1.1 GB on disk total; everything stays on your machine.',
   },
   {
-    label: 'Start the dev server',
+    label: 'Start Vite + the Kokoro server',
     command: 'npm run dev',
-    note: 'Opens on http://localhost:5173. The voice model is fetched on first use and cached by the browser for every subsequent run.',
+    note: 'Boots the Vite dev server and the Node TTS backend side-by-side. No network calls at runtime — the weights are already on disk. Opens http://localhost:5174.',
   },
 ];
 
@@ -162,9 +163,10 @@ export const Landing: React.FC<LandingProps> = ({ onLaunch }) => {
             Turn any PDF into a downloadable audio file, on your own machine.
           </h1>
           <p className="text-base md:text-lg text-on-surface-variant max-w-2xl leading-relaxed">
-            Auditory Architect runs a Kokoro-82M neural voice model entirely in
-            the browser. Upload a PDF, pick one of 14 voices, and get a WAV
-            back. No cloud, no accounts, no text ever leaves your device.
+            Auditory Architect runs a Kokoro-82M neural voice model entirely on
+            your machine — the browser talks to a bundled Node TTS server over
+            localhost only. Upload a PDF, pick one of 28 voices, get a WAV
+            back. No cloud, no accounts, no network calls at runtime.
           </p>
 
           <div className="flex flex-col sm:flex-row gap-3 pt-2">
@@ -197,10 +199,12 @@ export const Landing: React.FC<LandingProps> = ({ onLaunch }) => {
               Upload a PDF. Get a WAV.
             </h2>
             <p className="text-sm md:text-base text-on-surface-variant mt-2 max-w-2xl leading-relaxed">
-              One flow, start to finish: drop a PDF into the library, click
-              Generate Audio File, and the whole document is synthesized to a
-              single WAV you can save, sync to a phone, or play in any OS
-              audio app.
+              Drop a PDF, click Start audio job, and walk away. Synthesis
+              runs in the background on a 5-worker Kokoro pool; every
+              sentence is saved to your device as soon as it's ready, so
+              you can close the tab, refresh, or come back tomorrow and
+              the job picks up where it left off. The final WAV downloads
+              automatically when the last sentence finishes.
             </p>
           </div>
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
@@ -211,13 +215,13 @@ export const Landing: React.FC<LandingProps> = ({ onLaunch }) => {
             />
             <Feature
               icon="graphic_eq"
-              title="Kokoro-82M out"
-              body="The Kokoro neural model synthesizes the document sentence by sentence in your browser, using WebGPU or WASM."
+              title="Parallel Kokoro-82M"
+              body="The Node server runs five onnxruntime-node workers in parallel. The whole document is queued as a job; sentences fan out across the pool and stream back as they finish."
             />
             <Feature
               icon="record_voice_over"
-              title="14 neural voices"
-              body="Switch between American, British, and multilingual voices. Each is a small embedding loaded on demand."
+              title="28 neural voices"
+              body="Full American + British roster, female and male. Each voice is a ~510 KB embedding swapped in instantly at generate time."
             />
             <Feature
               icon="download"
@@ -230,9 +234,14 @@ export const Landing: React.FC<LandingProps> = ({ onLaunch }) => {
               body="No cloud API, no telemetry, no account. The PDF and every byte of audio stay on your machine."
             />
             <Feature
+              icon="save"
+              title="Survives refresh"
+              body="Jobs and per-sentence PCM are written to IndexedDB as they arrive. Close the tab, kill the browser, reboot — on next load the job reconnects to the server and keeps going. Pause, resume, or download from any device that keeps its own IndexedDB."
+            />
+            <Feature
               icon="bolt"
               title="Fast on localhost"
-              body="WebGPU synthesis is real-time on a recent laptop. A 30-page document finishes in a couple of minutes."
+              body="Five parallel workers on a 10-core M-series laptop render roughly five sentences per second. A 30-page document finishes in a minute or two; a full 300-page book fits in one coffee break."
             />
           </div>
         </section>
@@ -247,9 +256,9 @@ export const Landing: React.FC<LandingProps> = ({ onLaunch }) => {
               Run it locally
             </h2>
             <p className="text-sm md:text-base text-on-surface-variant mt-2 max-w-2xl leading-relaxed">
-              Three commands. You need Node 18+, npm, and Git. The model is
-              fetched on first synthesis and cached by the browser from then
-              on.
+              Three commands. You need Node 18+, npm, Git, and Git LFS. Once
+              the clone finishes, everything runs fully offline — the dev
+              server never calls out to HuggingFace or anywhere else.
             </p>
           </div>
           <div className="rounded-2xl bg-surface-container-lowest shadow-ambient p-5 md:p-8 space-y-6">
@@ -276,16 +285,13 @@ export const Landing: React.FC<LandingProps> = ({ onLaunch }) => {
                 Why not just use the web demo?
               </h3>
               <p className="text-sm text-on-surface-variant leading-relaxed">
-                First use pulls <b>~92 MB of ONNX weights</b> plus{' '}
-                <b>~7 MB of voice embeddings</b> across 14 files. Everything is
-                cached after that, but the cold start is heavy and CDN
-                latency makes it worse. Synthesis itself is compute-heavy and
-                markedly faster when the page is served from{' '}
-                <code className="font-mono text-[12px] px-1.5 py-0.5 rounded bg-surface-container-low">
-                  localhost
-                </code>
-                . The web demo works, but it's meant as a preview — clone the
-                repo for real use.
+                The hosted demo can only run <b>Kokoro in the browser</b> via
+                onnxruntime-web — ~92 MB of weights over the CDN and synthesis
+                competing with the rest of your page for compute. The local
+                flow runs the same q8 model on a <b>bundled Node server</b>{' '}
+                via onnxruntime-node, which is noticeably faster and frees
+                the browser tab from the compute load.
+                The web demo works as a preview; clone the repo for real use.
               </p>
             </div>
           </div>
@@ -323,8 +329,8 @@ export const Landing: React.FC<LandingProps> = ({ onLaunch }) => {
         </section>
 
         <footer className="pt-4 pb-6 text-xs font-label text-on-surface-variant text-center">
-          Auditory Architect runs entirely in your browser. No backend, no
-          analytics.
+          Auditory Architect runs entirely on your machine. No cloud backend,
+          no analytics, no runtime network calls.
         </footer>
       </div>
     </div>

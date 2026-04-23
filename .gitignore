@@ -37,7 +37,7 @@ logs
 tmp-home
 npm_cache
 
-# Downloaded model weights — fetched automatically at runtime from HuggingFace.
-# Never commit large binary model files to git.
+# Kokoro-82M weights live under public/models/ and are tracked via Git LFS
+# (see .gitattributes). They ship with the repo so the app runs fully offline
+# after `git clone && git lfs pull`. Legacy server/models/ cache stays ignored.
 server/models/
-public/models/
