@@ -261,21 +261,15 @@ export default function App() {
   const [jobsTick, setJobsTick] = useState(0); // bump when store notifies
   const [primaryJobId, setPrimaryJobId] = useState<string | null>(null);
   const [storedMb, setStoredMb] = useState<number>(0);
-  const downloadedRef = useRef<Set<string>>(new Set());
+  const downloadedRef = useRef<Set<string>>(
+    new Set(JSON.parse(localStorage.getItem('aa-downloaded-jobs') ?? '[]'))
+  );
   // Legacy (in-browser fallback path) export state — only used if we ever
   // bring back the Vercel/browser-only build. Unused on the local server.
   const exportCancelRef = useRef(false);
 
   // LAN URL for QR code in Settings — fetched once on mount from /api/health.
   const [lanUrl, setLanUrl] = useState<string | null>(null);
-  useEffect(() => {
-    const SERVER_BASE: string =
-      (import.meta as any).env?.VITE_KOKORO_SERVER || 'http://localhost:3101';
-    fetch(`${SERVER_BASE}/api/health`)
-      .then((r) => r.json())
-      .then((data) => { if (data.lanUrl) setLanUrl(data.lanUrl); })
-      .catch(() => { /* server not running; leave lanUrl null */ });
-  }, []);
 
   // Subscribe to the jobs store. resumeAll() reconnects any running jobs
   // that were persisted last session — this is what makes "close tab,
@@ -285,6 +279,20 @@ export default function App() {
     const unsub = subscribeJobs(() => { if (mounted) setJobsTick((t) => t + 1); });
     resumeAllJobs().catch((err) => console.warn('[jobs] resumeAll failed', err));
     return () => { mounted = false; unsub(); };
+  }, []);
+
+  // Probe /api/health once on mount to get the server's LAN IP. We let the
+  // client append its own port so the QR code is always correct regardless
+  // of which Vite port is actually in use.
+  useEffect(() => {
+    fetch('/api/health')
+      .then((r) => r.json())
+      .then((data) => {
+        if (data.lanIp) {
+          setLanUrl(`http://${data.lanIp}:${window.location.port || '5174'}`);
+        }
+      })
+      .catch(() => { /* server not running — ignore */ });
   }, []);
 
   const jobs = useMemo(() => listJobs(), [jobsTick]);
@@ -303,6 +311,10 @@ export default function App() {
     for (const j of jobs) {
       if (j.status === 'done' && !downloadedRef.current.has(j.id)) {
         downloadedRef.current.add(j.id);
+        try {
+          localStorage.setItem('aa-downloaded-jobs',
+            JSON.stringify([...downloadedRef.current]));
+        } catch {}
         // Fire-and-forget; downloadJob re-opens a transaction to IDB, so
         // this is safe outside the render loop.
         downloadTtsJob(j.id, settings.preferredFormat).catch((err) => {

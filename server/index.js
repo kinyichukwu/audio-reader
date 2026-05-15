@@ -69,6 +69,18 @@ env.backends.onnx.wasm.numThreads = 1;
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
 const PORT = Number(process.env.PORT || 3101);
+
+/** Return the first non-loopback IPv4 address on this machine, or null. */
+function getLanIp() {
+    const ifaces = os.networkInterfaces();
+    for (const name of Object.keys(ifaces)) {
+        for (const iface of ifaces[name] || []) {
+            if (iface.family === 'IPv4' && !iface.internal) return iface.address;
+        }
+    }
+    return null;
+}
+const lanIp = getLanIp();
 const MODEL_ID = 'onnx-community/Kokoro-82M-v1.0-ONNX';
 const DTYPE = process.env.DTYPE || 'q8';
 // Default workers = all logical CPUs, capped at 10 (each carries ~150 MB
@@ -245,7 +257,7 @@ app.get('/api/health', (_req, res) => {
         workers: WORKER_COUNT,
         voices: Array.from(activeVoiceSet),
         pid: process.pid,
-        lanUrl: lanIp ? `http://${lanIp}:5173` : null,
+        lanIp: lanIp ?? null,
     });
 });
 
