@@ -2,7 +2,7 @@
 
 A local, privacy-first PDF-to-audio reader. Upload any PDF and it gets converted to natural-sounding speech using the Kokoro AI model — entirely on your own machine. No cloud, no accounts, no data leaves your device.
 
-![Status](https://img.shields.io/badge/status-active-brightgreen) ![Local](https://img.shields.io/badge/runs-100%25%20locally-blue) ![PWA](https://img.shields.io/badge/PWA-installable-purple)
+[![CI](https://github.com/kinyichukwu/audio-reader/actions/workflows/ci.yml/badge.svg)](https://github.com/kinyichukwu/audio-reader/actions/workflows/ci.yml) ![Status](https://img.shields.io/badge/status-active-brightgreen) ![Local](https://img.shields.io/badge/runs-100%25%20locally-blue) ![PWA](https://img.shields.io/badge/PWA-installable-purple)
 
 ---
 
