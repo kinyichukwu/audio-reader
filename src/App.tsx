@@ -16,6 +16,7 @@ import {
   type ExportProgress,
 } from './export';
 import { downloadBlob } from './audio';
+import { QRCodeSVG } from 'qrcode.react';
 import {
   createJob as createTtsJob,
   cancelJob as cancelTtsJob,
@@ -2382,10 +2383,12 @@ const SettingsView: React.FC<{
         <div className="rounded-2xl bg-surface-container-lowest p-4 shadow-ambient">
           <div className="font-label text-sm font-semibold mb-3">Open on another device</div>
           <div className="flex items-center gap-4">
-            <img
-              src={`https://api.qrserver.com/v1/create-qr-code/?size=160x160&data=${encodeURIComponent(lanUrl)}`}
-              alt="QR code"
-              className="w-[120px] h-[120px] rounded-lg"
+            <QRCodeSVG
+              value={lanUrl}
+              size={120}
+              bgColor="transparent"
+              fgColor="currentColor"
+              className="rounded-lg"
             />
             <div>
               <p className="text-xs text-on-surface-variant font-label mb-1">Scan from your phone</p>
