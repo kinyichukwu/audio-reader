@@ -212,6 +212,22 @@ async function hasPcm(jobId: string, idx: number): Promise<boolean> {
   return !!hit;
 }
 
+async function getPcmAt(jobId: string, idx: number): Promise<Float32Array | null> {
+  return idbTx(STORE_PCM, 'readonly', (tx) =>
+    new Promise<Float32Array | null>((resolve, reject) => {
+      const r = tx.objectStore(STORE_PCM).get([jobId, idx]);
+      r.onsuccess = () => {
+        const v = r.result as { pcm: ArrayBuffer } | undefined;
+        if (!v) { resolve(null); return; }
+        const aligned = new ArrayBuffer(v.pcm.byteLength);
+        new Uint8Array(aligned).set(new Uint8Array(v.pcm));
+        resolve(new Float32Array(aligned));
+      };
+      r.onerror = () => reject(r.error);
+    }),
+  );
+}
+
 async function getAllPcm(jobId: string): Promise<Float32Array[]> {
   return idbTx(STORE_PCM, 'readonly', (tx) => {
     const store = tx.objectStore(STORE_PCM);
@@ -731,4 +747,120 @@ export async function clearTerminalJobs(): Promise<void> {
     j => j.status === 'done' || j.status === 'cancelled' || j.status === 'error',
   );
   await Promise.all(terminal.map(j => deleteJob(j.id)));
+}
+
+/**
+ * Open a save-file picker immediately (within the user-gesture window) and
+ * stream WAV audio to disk sentence-by-sentence as PCM arrives from the
+ * ongoing SSE feed. The WAV header is written with placeholder sizes first;
+ * on completion we seek back and patch in the real RIFF/data chunk sizes.
+ *
+ * Requires the File System Access API (Chrome / Edge). Throws a descriptive
+ * error on unsupported browsers.
+ */
+export async function streamJobLive(id: string): Promise<void> {
+  const job = cache.get(id);
+  if (!job) throw new Error('job not found');
+  if (!('showSaveFilePicker' in window)) {
+    throw new Error(
+      'File System Access API not supported in this browser. Use the Download button once the job completes.',
+    );
+  }
+
+  const filename = filenameFromPdfName(job.pdfName, '.wav');
+
+  // Must call showSaveFilePicker synchronously before any await so it stays
+  // within the user-gesture window; the picker will be blocked otherwise.
+  const handle = await (window as any).showSaveFilePicker({
+    suggestedName: filename,
+    types: [{ description: 'WAV Audio', accept: { 'audio/wav': ['.wav'] } }],
+  });
+  const writable = await handle.createWritable();
+
+  const sampleRate = job.sampleRate;
+  const silenceSamples = Math.round(0.15 * sampleRate); // 150 ms gap
+  const silenceInt16 = new Int16Array(silenceSamples);   // zeroes
+
+  // Write a 44-byte placeholder WAV header. Sizes will be patched at the end.
+  const headerBuf = new ArrayBuffer(44);
+  const hv = new DataView(headerBuf);
+  let p = 0;
+  const ws = (s: string) => { for (let i = 0; i < s.length; i++) hv.setUint8(p++, s.charCodeAt(i)); };
+  const u32 = (n: number) => { hv.setUint32(p, n, true); p += 4; };
+  const u16 = (n: number) => { hv.setUint16(p, n, true); p += 2; };
+  ws('RIFF'); u32(0xffffffff); ws('WAVE');
+  ws('fmt '); u32(16); u16(1); u16(1);
+  u32(sampleRate); u32(sampleRate * 2); u16(2); u16(16);
+  ws('data'); u32(0xffffffff);
+  await writable.write(new Uint8Array(headerBuf));
+
+  let totalDataBytes = 0;
+  let nextIdx = 0;
+
+  // Drain any PCM already in IDB (job may already be partially done).
+  const drainAvailable = async () => {
+    while (true) {
+      const chunk = await getPcmAt(id, nextIdx);
+      if (!chunk) break;
+
+      // Convert Float32 → Int16
+      const int16 = new Int16Array(chunk.length);
+      for (let i = 0; i < chunk.length; i++) {
+        let s = chunk[i];
+        if (s > 1) s = 1; else if (s < -1) s = -1;
+        int16[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
+      }
+      await writable.write(new Uint8Array(int16.buffer));
+      totalDataBytes += int16.byteLength;
+
+      // Silence gap between sentences
+      if (nextIdx < job.totalSentences - 1) {
+        await writable.write(new Uint8Array(silenceInt16.buffer));
+        totalDataBytes += silenceInt16.byteLength;
+      }
+      nextIdx++;
+    }
+  };
+
+  await drainAvailable();
+
+  // If the job isn't already in a terminal state, subscribe and keep draining.
+  const currentStatus = cache.get(id)?.status;
+  if (
+    currentStatus !== 'done' &&
+    currentStatus !== 'error' &&
+    currentStatus !== 'cancelled' &&
+    currentStatus !== 'interrupted'
+  ) {
+    await new Promise<void>((resolve) => {
+      const unsub = subscribe(async () => {
+        await drainAvailable();
+        const j = cache.get(id);
+        if (!j) { unsub(); resolve(); return; }
+        if (
+          j.status === 'done' ||
+          j.status === 'error' ||
+          j.status === 'cancelled' ||
+          j.status === 'interrupted'
+        ) {
+          unsub();
+          resolve();
+        }
+      });
+    });
+  }
+
+  // Patch the real RIFF chunk size at offset 4 (= 36 + totalDataBytes).
+  const riffSizeBuf = new ArrayBuffer(4);
+  new DataView(riffSizeBuf).setUint32(0, 36 + totalDataBytes, true);
+  await writable.seek(4);
+  await writable.write(new Uint8Array(riffSizeBuf));
+
+  // Patch the real data chunk size at offset 40.
+  const dataSizeBuf = new ArrayBuffer(4);
+  new DataView(dataSizeBuf).setUint32(0, totalDataBytes, true);
+  await writable.seek(40);
+  await writable.write(new Uint8Array(dataSizeBuf));
+
+  await writable.close();
 }

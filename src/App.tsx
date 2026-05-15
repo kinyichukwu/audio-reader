@@ -24,6 +24,7 @@ import {
   resumeJob as resumeTtsJob,
   deleteJob as deleteTtsJob,
   downloadJob as downloadTtsJob,
+  streamJobLive,
   listJobs,
   subscribe as subscribeJobs,
   resumeAll as resumeAllJobs,
@@ -1116,13 +1117,26 @@ const JobRow: React.FC<{ job: JobRecord; compact?: boolean }> = ({ job }) => {
         </div>
         <div className="flex gap-1 shrink-0">
           {job.status === 'running' && (
-            <button
-              title="Pause (keeps what's synthesized so far)"
-              onClick={() => pauseTtsJob(job.id).catch(() => {})}
-              className="w-8 h-8 rounded-full bg-surface-container-high flex items-center justify-center hover:bg-surface-container transition-colors"
-            >
-              <Icon name="pause" className="text-[16px]" />
-            </button>
+            <>
+              <button
+                title="Stream WAV to disk as it generates"
+                onClick={() =>
+                  streamJobLive(job.id).catch((err) => {
+                    if (err.name !== 'AbortError') alert(`Live stream failed: ${err.message}`);
+                  })
+                }
+                className="w-8 h-8 rounded-full bg-surface-container-high flex items-center justify-center hover:bg-surface-container transition-colors"
+              >
+                <Icon name="download_for_offline" className="text-[16px]" />
+              </button>
+              <button
+                title="Pause (keeps what's synthesized so far)"
+                onClick={() => pauseTtsJob(job.id).catch(() => {})}
+                className="w-8 h-8 rounded-full bg-surface-container-high flex items-center justify-center hover:bg-surface-container transition-colors"
+              >
+                <Icon name="pause" className="text-[16px]" />
+              </button>
+            </>
           )}
           {(job.status === 'paused' || job.status === 'interrupted') && (
             <button
