@@ -303,6 +303,8 @@ export async function deleteModelFromStorage(): Promise<void> {
   } catch { /* ignore */ }
 }
 
+export type TTSBackendMode = 'auto' | 'browser';
+
 export class TTSEngine {
   private static _instance: TTSEngine | null = null;
 
@@ -317,6 +319,12 @@ export class TTSEngine {
    * the local Node server instead of loading the in-browser ONNX engine.
    */
   private serverHealth: ServerHealth | null = null;
+  /**
+   * Backend selection mode. 'auto' (default) probes the local server and
+   * falls back to the browser engine. 'browser' always uses the in-browser
+   * kokoro-js engine, skipping the server probe entirely.
+   */
+  private mode: TTSBackendMode = 'auto';
 
   static getInstance(): TTSEngine {
     if (!TTSEngine._instance) TTSEngine._instance = new TTSEngine();
@@ -325,6 +333,16 @@ export class TTSEngine {
 
   getStatus(): ModelStatus { return this.status; }
   getCurrentVoiceId(): VoiceId { return this.currentVoiceId; }
+  getMode(): TTSBackendMode { return this.mode; }
+
+  /**
+   * Change the backend mode. Call reset() after this to re-initialize
+   * with the new mode on the next loadModel() call.
+   */
+  setMode(mode: TTSBackendMode): void {
+    this.mode = mode;
+  }
+
   /**
    * True when a local Kokoro server answered the health probe. The UI
    * uses this to decide between the server-side background job queue
@@ -360,16 +378,21 @@ export class TTSEngine {
 
     this.loadPromise = (async () => {
       try {
-        // Probe the local Node server FIRST, before flipping to the
-        // 'initializing' UI state. If it answers healthy, the model is
-        // already in RAM on the server side — there is nothing to load
-        // in the browser, and surfacing a progress bar would be a lie.
-        const health = await getServerHealth();
-        if (health) {
-          this.serverHealth = health;
-          this.tts = null;
-          this._setStatus('ready');
-          return;
+        // When mode is 'auto', probe the local Node server FIRST, before
+        // flipping to the 'initializing' UI state. If it answers healthy,
+        // the model is already in RAM on the server side — there is nothing
+        // to load in the browser, and surfacing a progress bar would be a
+        // lie.
+        // When mode is 'browser', skip the probe entirely and always use
+        // the in-browser kokoro-js engine.
+        if (this.mode === 'auto') {
+          const health = await getServerHealth();
+          if (health) {
+            this.serverHealth = health;
+            this.tts = null;
+            this._setStatus('ready');
+            return;
+          }
         }
 
         // Server unreachable → fall back to in-browser kokoro-js. Only
@@ -515,11 +538,12 @@ export class TTSEngine {
     }
   }
 
-  /** Wipe all Kokoro state and reset the singleton. */
+  /** Wipe all Kokoro state and reset the singleton. The mode is preserved. */
   reset(): void {
     this.tts = null;
     this.status = 'idle';
     this.loadPromise = null;
+    this.serverHealth = null;
     TTSEngine._instance = null;
   }
 

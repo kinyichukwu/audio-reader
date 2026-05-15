@@ -8,6 +8,7 @@ import {
   PIPER_VOICES,
   type ModelStatus,
   type ProgressEvent as TtsProgressEvent,
+  type TTSBackendMode,
 } from './tts';
 import { WebAudioPlayer, type PlayHandle } from './player';
 import { watchInstallState, type InstallState } from './install';
@@ -38,6 +39,11 @@ import {
   updateProgress as updateLibraryProgress,
   deleteDocument as deleteLibraryDocument,
 } from './library';
+import {
+  getSummary,
+  putSummary,
+  deleteSummary,
+} from './summaries';
 import Landing from './Landing';
 
 /* ------------------------------------------------------------------ */
@@ -68,6 +74,8 @@ interface Settings {
   highlightColor: string;
   autoScroll: boolean;
   preferredFormat: 'wav' | 'mp3';
+  ttsBackend: TTSBackendMode;
+  anthropicApiKey: string;
 }
 
 const VOICES: VoiceOption[] = PIPER_VOICES.map((v) => ({
@@ -91,6 +99,8 @@ const DEFAULT_SETTINGS: Settings = {
   highlightColor: 'rgba(248,160,16,0.28)',
   autoScroll: true,
   preferredFormat: 'wav',
+  ttsBackend: 'auto',
+  anthropicApiKey: '',
 };
 
 const NAV_ITEMS: Array<{ id: ViewName; label: string; icon: string }> = [
@@ -229,6 +239,9 @@ export default function App() {
     () => localStorage.getItem('aa-landing-dismissed') === '1'
   );
 
+  // AI Summary panel state
+  const [showSummaryPanel, setShowSummaryPanel] = useState(false);
+
   const textContainerRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   // Web Audio playback state — replaces the HTMLAudioElement pipeline.
@@ -358,8 +371,10 @@ export default function App() {
    * file). On iOS Safari, eagerly loading a large model behind a file
    * picker can trigger a tab-discard ("refresh") under memory pressure.
    */
-  const loadVoice = useCallback((voiceId: string) => {
+  const loadVoice = useCallback((voiceId: string, backendMode?: TTSBackendMode) => {
     const engine = TTSEngine.getInstance();
+    // Apply mode before loading so the probe logic uses the correct backend.
+    if (backendMode !== undefined) engine.setMode(backendMode);
     setModelError(null);
     return engine
       .loadVoice(
@@ -377,8 +392,8 @@ export default function App() {
   const ensureVoiceReady = useCallback(async () => {
     const engine = TTSEngine.getInstance();
     if (engine.getStatus() === 'ready' && engine.getCurrentVoiceId() === normalizeVoiceId(settings.voice)) return;
-    await loadVoice(settings.voice);
-  }, [settings.voice, loadVoice]);
+    await loadVoice(settings.voice, settings.ttsBackend);
+  }, [settings.voice, settings.ttsBackend, loadVoice]);
 
   /* -------- MediaSession (lock-screen + hardware controls) --------
    * Installed PWAs on iOS show these as lock-screen transport controls,
@@ -488,7 +503,9 @@ export default function App() {
       const k = cacheKey(docId, i);
       if (!audioCacheRef.current.has(k)) {
         audioCacheRef.current.set(k, null);
+        const prefetchGenId = activeGenerationId.current;
         fetchAudioBlob(chunks[i]).then((blob) => {
+          if (activeGenerationId.current !== prefetchGenId) return;
           if (blob) audioCacheRef.current.set(k, blob);
           else audioCacheRef.current.delete(k);
         });
@@ -511,6 +528,7 @@ export default function App() {
     let blob = audioCacheRef.current.get(key) ?? null;
     if (!blob) {
       blob = await fetchAudioBlob(chunks[index]);
+      if (genId !== activeGenerationId.current) return;
       if (blob) audioCacheRef.current.set(key, blob);
     }
     if (genId !== activeGenerationId.current) return;
@@ -736,9 +754,24 @@ export default function App() {
     // effect). If the user was playing, restart the current sentence once
     // the new voice is ready.
     const voiceChanged = patch.voice !== undefined && patch.voice !== settings.voice;
+    const backendChanged = patch.ttsBackend !== undefined && patch.ttsBackend !== settings.ttsBackend;
     const wasPlaying = isPlayingRef.current;
     if (voiceChanged && wasPlaying) haltPlayback();
+    if (backendChanged && wasPlaying) haltPlayback();
     setSettings((s) => ({ ...s, ...patch }));
+    if (backendChanged) {
+      // Reset engine with the new mode so the next loadModel() call uses
+      // the correct backend. Also clear caches to avoid stale audio from
+      // a previous backend route.
+      const engine = TTSEngine.getInstance();
+      engine.setMode(patch.ttsBackend!);
+      engine.reset();
+      audioCacheRef.current.clear();
+      decodedCacheRef.current.clear();
+      setModelStatus('idle');
+      setModelProgress(null);
+      setModelError(null);
+    }
     if (voiceChanged && wasPlaying) {
       // Wait for the new voice to load, then resume.
       const genId = activeGenerationId.current;
@@ -943,6 +976,7 @@ export default function App() {
           onBackToLibrary={() => setView('library')}
           onUpload={triggerUpload}
           uploadBusy={uploadBusy}
+          onSummarize={() => setShowSummaryPanel(true)}
         />
 
         {/* Model status banner ---------------------------------------- */}
@@ -1027,6 +1061,7 @@ export default function App() {
               settings={settings}
               onChange={updateSettings}
               modelStatus={modelStatus}
+              modelProgress={modelProgress}
               onDeleteModel={handleDeleteModel}
               lanUrl={lanUrl}
               storedMb={storedMb}
@@ -1052,6 +1087,16 @@ export default function App() {
 
       {/* Mobile bottom-nav -------------------------------------------- */}
       <BottomNav view={view} onViewChange={setView} />
+
+      {/* AI Summary slide-in panel ------------------------------------ */}
+      {showSummaryPanel && activeDoc && (
+        <AISummaryPanel
+          doc={activeDoc}
+          apiKey={settings.anthropicApiKey}
+          onClose={() => setShowSummaryPanel(false)}
+          onGoToSettings={() => { setShowSummaryPanel(false); setView('settings'); }}
+        />
+      )}
     </div>
   );
 }
@@ -1505,7 +1550,8 @@ const TopBar: React.FC<{
   onBackToLibrary: () => void;
   onUpload: () => void;
   uploadBusy: boolean;
-}> = ({ view, activeDoc, onBackToLibrary, onUpload, uploadBusy }) => {
+  onSummarize: () => void;
+}> = ({ view, activeDoc, onBackToLibrary, onUpload, uploadBusy, onSummarize }) => {
   return (
     <header
       className="flex items-center gap-3 md:gap-4 px-4 md:px-8 bg-surface safe-top"
@@ -1566,6 +1612,18 @@ const TopBar: React.FC<{
       >
         <Icon name={uploadBusy ? 'hourglass_top' : 'upload'} className="text-[20px]" />
       </button>
+
+      {/* Summarize button — visible in reader when a doc is loaded */}
+      {view === 'reader' && activeDoc && (
+        <button
+          onClick={onSummarize}
+          aria-label="AI Summary"
+          title="AI Summary"
+          className="w-9 h-9 rounded-full bg-surface-container-low flex items-center justify-center text-on-surface-variant hover:bg-secondary-container hover:text-secondary transition-colors"
+        >
+          <Icon name="auto_awesome" className="text-[20px]" />
+        </button>
+      )}
 
       <button
         className="hidden md:flex w-9 h-9 rounded-full bg-surface-container-low items-center justify-center text-on-surface-variant hover:bg-surface-container transition-colors"
@@ -2408,11 +2466,12 @@ const SettingsView: React.FC<{
   settings: Settings;
   onChange: (patch: Partial<Settings>) => void;
   modelStatus: ModelStatus;
+  modelProgress: TtsProgressEvent | null;
   onDeleteModel: () => void;
   lanUrl?: string | null;
   storedMb: number;
   hasTerminalJobs: boolean;
-}> = ({ settings, onChange, modelStatus, onDeleteModel, lanUrl, storedMb, hasTerminalJobs }) => {
+}> = ({ settings, onChange, modelStatus, modelProgress, onDeleteModel, lanUrl, storedMb, hasTerminalJobs }) => {
   const [confirmDelete, setConfirmDelete] = React.useState(false);
   const statusLabel: Record<ModelStatus, string> = {
     idle:         'Not downloaded',
@@ -2590,6 +2649,80 @@ const SettingsView: React.FC<{
         </div>
       </section>
 
+      {/* TTS Backend */}
+      <section className="grid grid-cols-12 gap-6 items-start">
+        <div className="col-span-12 md:col-span-4">
+          <h3 className="font-headline font-semibold">TTS Backend</h3>
+          <p className="text-sm text-on-surface-variant mt-2 font-label">
+            Choose where synthesis runs. Auto uses the local Node server when it's running and falls back to the browser engine. Browser mode always runs in-browser — no server needed.
+          </p>
+        </div>
+        <div className="col-span-12 md:col-span-8 bg-surface-container-low rounded-2xl p-6 space-y-3">
+          {([
+            {
+              value: 'auto' as const,
+              label: 'Auto',
+              description: 'Use local server when running, browser engine as fallback',
+            },
+            {
+              value: 'browser' as const,
+              label: 'Browser (WebGPU)',
+              description: 'Always run in-browser — no server needed. First use downloads ~85 MB model.',
+            },
+          ] satisfies Array<{ value: TTSBackendMode; label: string; description: string }>).map(({ value, label, description }) => {
+            const selected = settings.ttsBackend === value;
+            return (
+              <button
+                key={value}
+                onClick={() => onChange({ ttsBackend: value })}
+                className={`w-full text-left p-4 rounded-xl transition-colors relative ${
+                  selected
+                    ? 'bg-surface-container-lowest shadow-ambient'
+                    : 'bg-surface-container hover:bg-surface-container-high'
+                }`}
+              >
+                <div className="flex items-center gap-3">
+                  <div className={`w-4 h-4 rounded-full border-2 shrink-0 flex items-center justify-center ${
+                    selected ? 'border-secondary' : 'border-on-surface-variant'
+                  }`}>
+                    {selected && <div className="w-2 h-2 rounded-full bg-secondary" />}
+                  </div>
+                  <div>
+                    <div className="font-semibold font-label text-sm">{label}</div>
+                    <div className="text-xs text-on-surface-variant mt-0.5">{description}</div>
+                    {value === 'browser' && selected && (
+                      <div className={`text-xs mt-1 font-label ${
+                        typeof navigator !== 'undefined' && 'gpu' in navigator
+                          ? 'text-tertiary'
+                          : 'text-on-surface-variant'
+                      }`}>
+                        {typeof navigator !== 'undefined' && 'gpu' in navigator
+                          ? 'WebGPU detected — best performance'
+                          : 'WebGPU not available — will use WASM (slower)'}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </button>
+            );
+          })}
+          {settings.ttsBackend === 'browser' && modelStatus === 'initializing' && modelProgress && (
+            <div className="mt-2 space-y-1">
+              <div className="flex justify-between text-[11px] font-label text-on-surface-variant">
+                <span>Downloading model…</span>
+                <span>{Math.round(modelProgress.fraction * 100)}%</span>
+              </div>
+              <div className="h-1.5 bg-surface-container rounded-full overflow-hidden">
+                <div
+                  className="h-full bg-secondary rounded-full transition-all duration-300"
+                  style={{ width: `${Math.round(modelProgress.fraction * 100)}%` }}
+                />
+              </div>
+            </div>
+          )}
+        </div>
+      </section>
+
       {/* Voice Model Storage */}
       <section className="grid grid-cols-12 gap-6 items-start">
         <div className="col-span-12 md:col-span-4">
@@ -2696,6 +2829,44 @@ const SettingsView: React.FC<{
         </div>
       </section>
 
+      {/* AI Summary */}
+      <section className="grid grid-cols-12 gap-6 items-start">
+        <div className="col-span-12 md:col-span-4">
+          <h3 className="font-headline font-semibold">AI Summary</h3>
+          <p className="text-sm text-on-surface-variant mt-2 font-label">
+            Generate structured summaries of your documents using Claude AI. Summaries are cached locally and only generated once per document.
+          </p>
+        </div>
+        <div className="col-span-12 md:col-span-8 bg-surface-container-low rounded-2xl p-6 space-y-4">
+          <div>
+            <div className="text-[10px] tracking-widest uppercase font-label text-on-surface-variant mb-2">
+              Anthropic API Key
+            </div>
+            <input
+              type="password"
+              value={settings.anthropicApiKey}
+              onChange={e => onChange({ anthropicApiKey: e.target.value })}
+              placeholder="sk-ant-…"
+              autoComplete="off"
+              spellCheck={false}
+              className="w-full bg-surface-container rounded-xl px-4 py-2.5 font-label text-sm outline-none focus:ring-2 focus:ring-secondary/40 placeholder:text-on-surface-variant/50 transition"
+            />
+            <p className="text-xs text-on-surface-variant font-label mt-2">
+              Get a key at{' '}
+              <a
+                href="https://console.anthropic.com"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="text-secondary underline"
+              >
+                console.anthropic.com
+              </a>
+              . Your key is stored only in this browser and never leaves your device.
+            </p>
+          </div>
+        </div>
+      </section>
+
       {/* About / local */}
       <section className="grid grid-cols-12 gap-6 items-start">
         <div className="col-span-12 md:col-span-4">
@@ -2785,5 +2956,264 @@ const MiniPlayer: React.FC<{
         </button>
       </div>
     </div>
+  );
+};
+
+/* ==================================================================== */
+/* AI Summary Panel                                                      */
+/* ==================================================================== */
+type SummaryState =
+  | { kind: 'idle' }
+  | { kind: 'loading'; text: string }
+  | { kind: 'done'; text: string; generatedAt: number }
+  | { kind: 'error'; message: string };
+
+const AISummaryPanel: React.FC<{
+  doc: Document;
+  apiKey: string;
+  onClose: () => void;
+  onGoToSettings: () => void;
+}> = ({ doc, apiKey, onClose, onGoToSettings }) => {
+  const [state, setState] = React.useState<SummaryState>({ kind: 'idle' });
+  const abortRef = React.useRef<AbortController | null>(null);
+
+  // On mount: check cache, then auto-start if key present
+  React.useEffect(() => {
+    let mounted = true;
+    getSummary(doc.id).then((cached) => {
+      if (!mounted) return;
+      if (cached) {
+        setState({ kind: 'done', text: cached.summary, generatedAt: cached.generatedAt });
+      } else if (apiKey) {
+        // auto-generate on first open
+        startGeneration(apiKey, false);
+      }
+    }).catch(() => {
+      if (mounted && apiKey) startGeneration(apiKey, false);
+    });
+    return () => { mounted = false; };
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Cleanup any running stream on unmount
+  React.useEffect(() => {
+    return () => { abortRef.current?.abort(); };
+  }, []);
+
+  const startGeneration = React.useCallback(async (key: string, isRegenerate: boolean) => {
+    if (isRegenerate) {
+      await deleteSummary(doc.id).catch(() => {});
+    }
+
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+
+    setState({ kind: 'loading', text: '' });
+
+    // Build prompt text — join all sentences, truncate to ~6000 words
+    const fullText = doc.textChunks.join(' ').replace(/\s+/g, ' ').trim();
+    const words = fullText.split(' ');
+    const truncated = words.length > 6000 ? words.slice(0, 6000).join(' ') + '…' : fullText;
+
+    const prompt = `You are summarizing a document for an audio reader app. The user is listening to this document.
+
+Provide a structured summary with:
+1. A 2-3 sentence overview
+2. Key topics covered (bullet points)
+3. Main takeaways (bullet points)
+
+Keep the total summary under 300 words. Be direct and informative.
+
+Document text:
+${truncated}`;
+
+    try {
+      // Dynamic import so the SDK only loads when actually needed
+      const Anthropic = (await import('@anthropic-ai/sdk')).default;
+      const client = new Anthropic({ apiKey: key, dangerouslyAllowBrowser: true });
+
+      let accumulated = '';
+      const stream = client.messages.stream({
+        model: 'claude-haiku-4-5-20251001',
+        max_tokens: 1024,
+        messages: [{ role: 'user', content: prompt }],
+      });
+
+      for await (const event of stream) {
+        if (controller.signal.aborted) return;
+        if (
+          event.type === 'content_block_delta' &&
+          event.delta.type === 'text_delta'
+        ) {
+          accumulated += event.delta.text;
+          setState({ kind: 'loading', text: accumulated });
+        }
+      }
+
+      if (controller.signal.aborted) return;
+
+      const generatedAt = Date.now();
+      setState({ kind: 'done', text: accumulated, generatedAt });
+      putSummary({ docId: doc.id, summary: accumulated, generatedAt }).catch(console.error);
+    } catch (err) {
+      if (controller.signal.aborted) return;
+      const message = err instanceof Error ? err.message : 'Unknown error';
+      setState({ kind: 'error', message });
+    }
+  }, [doc]);
+
+  const handleRegenerate = () => {
+    if (!apiKey) return;
+    startGeneration(apiKey, true);
+  };
+
+  const formatDate = (ts: number) => {
+    const d = new Date(ts);
+    return d.toLocaleDateString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+  };
+
+  return (
+    <>
+      {/* Backdrop */}
+      <div
+        className="fixed inset-0 bg-black/30 z-40 backdrop-blur-[2px]"
+        onClick={onClose}
+        aria-hidden="true"
+      />
+
+      {/* Slide-in panel */}
+      <aside
+        className="fixed right-0 top-0 h-full w-full max-w-[480px] bg-surface z-50 flex flex-col shadow-2xl"
+        role="dialog"
+        aria-label="AI Summary"
+        style={{ animation: 'slideInRight 220ms ease-out' }}
+      >
+        {/* Header */}
+        <div className="flex items-center gap-3 px-5 py-4 border-b border-surface-container safe-top">
+          <div className="w-8 h-8 rounded-xl bg-secondary-container flex items-center justify-center shrink-0">
+            <Icon name="auto_awesome" className="text-[18px] text-secondary" />
+          </div>
+          <div className="flex-1 min-w-0">
+            <div className="font-headline font-semibold text-sm">AI Summary</div>
+            <div className="text-[11px] text-on-surface-variant font-label truncate">
+              {doc.name.replace(/\.pdf$/i, '')}
+            </div>
+          </div>
+          <div className="flex items-center gap-1 shrink-0">
+            {state.kind === 'done' && apiKey && (
+              <button
+                onClick={handleRegenerate}
+                title="Regenerate summary"
+                className="w-8 h-8 rounded-full flex items-center justify-center text-on-surface-variant hover:bg-surface-container transition-colors"
+              >
+                <Icon name="refresh" className="text-[18px]" />
+              </button>
+            )}
+            <button
+              onClick={onClose}
+              aria-label="Close summary panel"
+              className="w-8 h-8 rounded-full flex items-center justify-center text-on-surface-variant hover:bg-surface-container transition-colors"
+            >
+              <Icon name="close" className="text-[20px]" />
+            </button>
+          </div>
+        </div>
+
+        {/* Body */}
+        <div className="flex-1 overflow-y-auto p-5 space-y-4">
+          {!apiKey ? (
+            /* No API key */
+            <div className="flex flex-col items-center justify-center text-center gap-4 py-12">
+              <div className="w-14 h-14 rounded-2xl bg-surface-container-low flex items-center justify-center">
+                <Icon name="key" className="text-[28px] text-on-surface-variant" />
+              </div>
+              <div>
+                <div className="font-headline font-semibold text-base">API key required</div>
+                <p className="text-sm text-on-surface-variant font-label mt-1 leading-relaxed max-w-xs">
+                  Add your Anthropic API key in Settings to use AI summaries.
+                </p>
+              </div>
+              <button
+                onClick={onGoToSettings}
+                className="mt-2 px-5 py-2.5 bg-secondary text-on-secondary rounded-full font-label text-sm font-semibold hover:scale-[.98] transition-transform"
+              >
+                Open Settings
+              </button>
+            </div>
+          ) : state.kind === 'idle' ? (
+            /* Idle — should auto-start, but just in case */
+            <div className="flex items-center justify-center py-12">
+              <button
+                onClick={() => startGeneration(apiKey, false)}
+                className="px-5 py-2.5 bg-secondary text-on-secondary rounded-full font-label text-sm font-semibold"
+              >
+                Generate Summary
+              </button>
+            </div>
+          ) : state.kind === 'error' ? (
+            /* Error state */
+            <div className="flex flex-col items-center justify-center text-center gap-4 py-12">
+              <div className="w-14 h-14 rounded-2xl bg-error-container/30 flex items-center justify-center">
+                <Icon name="error_outline" className="text-[28px] text-error" />
+              </div>
+              <div>
+                <div className="font-headline font-semibold text-base">Generation failed</div>
+                <p className="text-sm text-on-surface-variant font-label mt-1 max-w-xs break-words">
+                  {state.message}
+                </p>
+              </div>
+              <button
+                onClick={handleRegenerate}
+                className="mt-2 px-5 py-2.5 bg-secondary text-on-secondary rounded-full font-label text-sm font-semibold hover:scale-[.98] transition-transform"
+              >
+                Retry
+              </button>
+            </div>
+          ) : (
+            /* Loading or done — show text */
+            <div>
+              {state.kind === 'loading' && (
+                <div className="flex items-center gap-2 mb-4">
+                  <span
+                    className="material-symbols-outlined text-[16px] text-secondary"
+                    style={{ animation: 'spin 1.4s linear infinite' }}
+                  >
+                    progress_activity
+                  </span>
+                  <span className="text-xs font-label text-on-surface-variant">Generating…</span>
+                </div>
+              )}
+              {state.kind === 'done' && (
+                <div className="flex items-center gap-2 mb-4">
+                  <Icon name="check_circle" className="text-[16px] text-secondary" />
+                  <span className="text-xs font-label text-on-surface-variant">
+                    Generated {formatDate(state.generatedAt)}
+                  </span>
+                </div>
+              )}
+              <div className="prose-sm text-on-surface font-body leading-relaxed whitespace-pre-wrap text-sm">
+                {state.text}
+                {state.kind === 'loading' && (
+                  <span className="inline-block w-1.5 h-4 bg-secondary rounded-sm align-text-bottom ml-0.5 animate-pulse" />
+                )}
+              </div>
+            </div>
+          )}
+        </div>
+      </aside>
+
+      {/* Slide-in keyframe */}
+      <style>{`
+        @keyframes slideInRight {
+          from { transform: translateX(100%); }
+          to   { transform: translateX(0); }
+        }
+        @keyframes spin {
+          from { transform: rotate(0deg); }
+          to   { transform: rotate(360deg); }
+        }
+      `}</style>
+    </>
   );
 };
