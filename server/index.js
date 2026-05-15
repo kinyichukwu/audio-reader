@@ -52,6 +52,16 @@ import { resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import os from 'node:os';
 
+function getLanIp() {
+  const ifaces = os.networkInterfaces();
+  for (const iface of Object.values(ifaces)) {
+    for (const addr of (iface || [])) {
+      if (addr.family === 'IPv4' && !addr.internal) return addr.address;
+    }
+  }
+  return null;
+}
+
 env.allowRemoteModels = false;
 env.cacheDir = '../public/models';
 env.backends.onnx.wasm.numThreads = 1;
@@ -227,6 +237,7 @@ app.use((err, _req, res, next) => {
 });
 
 app.get('/api/health', (_req, res) => {
+    const lanIp = getLanIp();
     res.json({
         ready: poolReady(),
         dtype: DTYPE,
@@ -234,6 +245,7 @@ app.get('/api/health', (_req, res) => {
         workers: WORKER_COUNT,
         voices: Array.from(activeVoiceSet),
         pid: process.pid,
+        lanUrl: lanIp ? `http://${lanIp}:5173` : null,
     });
 });
 

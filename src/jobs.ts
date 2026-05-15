@@ -47,7 +47,14 @@
  * happy path (server stays up) is by far the common case.
  */
 
-import { encodeWavFromChunks, downloadBlob, filenameFromPdfName } from './audio';
+import {
+  encodeWavFromChunks,
+  encodeWavStream,
+  encodeMp3Stream,
+  streamDownload,
+  downloadBlob,
+  filenameFromPdfName,
+} from './audio';
 
 /* ------------------------------------------------------------------ */
 /* Types                                                               */
@@ -653,17 +660,25 @@ export async function deleteJob(id: string): Promise<void> {
 }
 
 /**
- * Stitch every stored PCM chunk for a job into a WAV Blob and trigger
- * a browser download. Safe to call multiple times — the PCM lives in
- * IDB until the user deletes the job.
+ * Stitch every stored PCM chunk for a job into an audio file (WAV or MP3)
+ * and trigger a streaming browser download.
  */
-export async function downloadJob(id: string, sentenceGapMs = 150): Promise<void> {
+export async function downloadJob(
+  id: string,
+  format: 'wav' | 'mp3' = 'wav',
+  sentenceGapMs = 150,
+): Promise<void> {
   const job = cache.get(id);
   if (!job) throw new Error('job not found');
   const pcms = await getAllPcm(id);
   if (pcms.length === 0) throw new Error('No audio stored for this job yet.');
-  const blob = await encodeWavFromChunks(pcms, job.sampleRate, sentenceGapMs);
-  downloadBlob(blob, filenameFromPdfName(job.pdfName, '.wav'));
+
+  const filename = filenameFromPdfName(job.pdfName, format === 'mp3' ? '.mp3' : '.wav');
+  const stream = format === 'mp3'
+    ? encodeMp3Stream(pcms, job.sampleRate, sentenceGapMs)
+    : encodeWavStream(pcms, job.sampleRate, sentenceGapMs);
+
+  await streamDownload(filename, stream);
 }
 
 /**

@@ -11,10 +11,14 @@
  *
  * WAV is deliberately uncompressed here. An hour of 24 kHz mono 16-bit
  * PCM is ~170 MB. That's fine for laptop-class use (the whole point of
- * the "download and play locally" flow). If that turns out to be painful
- * for larger books, swap this for MP3 via lamejs (~70 KB WASM, 10× smaller
- * files) later — the stream() chunking already gives us the right shape.
+ * the "download and play locally" flow).
+ *
+ * MP3 export is now supported via lamejs for 10x smaller files.
  */
+
+// @ts-ignore - lamejs is a legacy UMD module
+// import lamejs from 'lamejs';
+
 
 /**
  * Concatenate a list of Float32 PCM buffers, optionally padding silence
@@ -118,6 +122,58 @@ self.onmessage = function(e) {
 `;
 
 /**
+ * Worker for MP3 encoding. Uses lamejs (loaded via CDN for PWA portability).
+ */
+const MP3_WORKER_SRC = `
+self.importScripts('https://cdnjs.cloudflare.com/ajax/libs/lamejs/1.2.1/lame.min.js');
+
+self.onmessage = function(e) {
+  const { chunks, sampleRate, bitRate, silenceMs } = e.data;
+  const encoder = new self.lamejs.Mp3Encoder(1, sampleRate, bitRate || 128);
+  const silenceSamples = Math.max(0, Math.round((silenceMs / 1000) * sampleRate));
+  const silenceBuf = new Int16Array(silenceSamples);
+
+  for (let i = 0; i < chunks.length; i++) {
+    const float32 = chunks[i];
+    const int16 = new Int16Array(float32.length);
+    for (let j = 0; j < float32.length; j++) {
+      let s = float32[j];
+      if (s > 1) s = 1; else if (s < -1) s = -1;
+      int16[j] = s < 0 ? (s * 0x8000) : (s * 0x7fff);
+    }
+
+    const mp3 = encoder.encodeBuffer(int16);
+    if (mp3.length > 0) {
+      const copy = new Uint8Array(mp3.length);
+      copy.set(mp3);
+      self.postMessage({ type: 'chunk', data: copy.buffer }, [copy.buffer]);
+    }
+
+    if (i < chunks.length - 1 && silenceSamples > 0) {
+      const smp3 = encoder.encodeBuffer(silenceBuf);
+      if (smp3.length > 0) {
+        const copy = new Uint8Array(smp3.length);
+        copy.set(smp3);
+        self.postMessage({ type: 'chunk', data: copy.buffer }, [copy.buffer]);
+      }
+    }
+
+    if (i % 10 === 0) self.postMessage({ type: 'progress', index: i, total: chunks.length });
+  }
+
+  const final = encoder.flush();
+  if (final.length > 0) {
+    const copy = new Uint8Array(final.length);
+    copy.set(final);
+    self.postMessage({ type: 'chunk', data: copy.buffer }, [copy.buffer]);
+  }
+
+  self.postMessage({ type: 'done' });
+};
+`;
+
+
+/**
  * Encode a list of per-sentence Float32 PCM chunks as a 16-bit WAV Blob.
  *
  * Unlike `encodeWav()` this never allocates a single giant buffer:
@@ -203,6 +259,219 @@ export async function encodeWavFromChunks(
   }
   return new Blob(parts, { type: 'audio/wav' });
 }
+
+/**
+ * Stream-encode a list of PCM chunks as a WAV file.
+ * Yields the header immediately, then chunks as they are converted in parallel.
+ */
+export function encodeWavStream(
+  chunks: Float32Array[],
+  sampleRate: number,
+  silenceMs = 120,
+): ReadableStream<Uint8Array> {
+  const silenceSamples = Math.max(0, Math.round((silenceMs / 1000) * sampleRate));
+  let totalSamples = 0;
+  for (let i = 0; i < chunks.length; i++) {
+    totalSamples += chunks[i].length;
+    if (i < chunks.length - 1) totalSamples += silenceSamples;
+  }
+
+  // Header
+  const dataBytes = totalSamples * 2;
+  const header = new ArrayBuffer(44);
+  const v = new DataView(header);
+  let p = 0;
+  const ws = (s: string) => { for (let i = 0; i < s.length; i++) v.setUint8(p++, s.charCodeAt(i)); };
+  const u32 = (n: number) => { v.setUint32(p, n, true); p += 4; };
+  const u16 = (n: number) => { v.setUint16(p, n, true); p += 2; };
+  ws('RIFF'); u32(36 + dataBytes); ws('WAVE');
+  ws('fmt '); u32(16); u16(1); u16(1);
+  u32(sampleRate); u32(sampleRate * 2); u16(2); u16(16);
+  ws('data'); u32(dataBytes);
+
+  return new ReadableStream({
+    async start(controller) {
+      controller.enqueue(new Uint8Array(header));
+      
+      const workerCount = Math.min(chunks.length, navigator.hardwareConcurrency || 4);
+      const blobUrl = URL.createObjectURL(new Blob([ENCODE_WORKER_SRC], { type: 'application/javascript' }));
+      const pool = Array.from({ length: workerCount }, () => new Worker(blobUrl));
+      
+      const silenceInt16 = silenceSamples > 0 ? new Int16Array(silenceSamples) : null;
+      let nextToEmit = 0;
+      const results = new Map<number, Int16Array>();
+
+      try {
+        await new Promise<void>((resolve, reject) => {
+          let nextToAssign = 0;
+          let completed = 0;
+
+          pool.forEach((worker) => {
+            const assign = () => {
+              if (nextToAssign >= chunks.length) return;
+              const idx = nextToAssign++;
+              const chunk = chunks[idx];
+              worker.onmessage = (e) => {
+                results.set(idx, e.data.int16);
+                // Emit what we can in order
+                while (results.has(nextToEmit)) {
+                  controller.enqueue(new Uint8Array(results.get(nextToEmit)!.buffer));
+                  results.delete(nextToEmit);
+                  if (nextToEmit < chunks.length - 1 && silenceInt16) {
+                    controller.enqueue(new Uint8Array(silenceInt16.buffer));
+                  }
+                  nextToEmit++;
+                }
+                completed++;
+                if (completed === chunks.length) resolve();
+                else assign();
+              };
+              worker.onerror = reject;
+              worker.postMessage({ samples: chunk, id: idx }, [chunk.buffer]);
+            };
+            assign();
+          });
+        });
+        controller.close();
+      } catch (err) {
+        controller.error(err);
+      } finally {
+        pool.forEach(w => w.terminate());
+        URL.revokeObjectURL(blobUrl);
+      }
+    }
+  });
+}
+
+
+/**
+ * Encode a list of PCM chunks as an MP3 Blob.
+ * 10x smaller than WAV but requires a heavy CPU pass.
+ */
+export async function encodeMp3FromChunks(
+  chunks: Float32Array[],
+  sampleRate: number,
+  silenceMs = 120,
+  bitRate = 128,
+  onProgress?: (idx: number, total: number) => void,
+): Promise<Blob> {
+  const blobUrl = URL.createObjectURL(
+    new Blob([MP3_WORKER_SRC], { type: 'application/javascript' }),
+  );
+  const worker = new Worker(blobUrl);
+
+  try {
+    return await new Promise<Blob>((resolve, reject) => {
+      const chunks_collected: Uint8Array[] = [];
+      worker.onmessage = (e) => {
+        if (e.data.type === 'progress') {
+          onProgress?.(e.data.index, e.data.total);
+        } else if (e.data.type === 'chunk') {
+          chunks_collected.push(new Uint8Array(e.data.data));
+        } else if (e.data.type === 'done') {
+          let total = 0;
+          for (const c of chunks_collected) total += c.length;
+          const result = new Uint8Array(total);
+          let off = 0;
+          for (const c of chunks_collected) { result.set(c, off); off += c.length; }
+          resolve(new Blob([result], { type: 'audio/mp3' }));
+        }
+      };
+      worker.onerror = reject;
+      // Note: we don't transfer the buffers here because we need them
+      // for the next worker or to keep them in IDB. If memory is tight,
+      // the caller should manage this.
+      worker.postMessage({ chunks, sampleRate, bitRate, silenceMs });
+    });
+  } finally {
+    worker.terminate();
+    URL.revokeObjectURL(blobUrl);
+  }
+}
+
+/**
+ * Stream-encode a list of PCM chunks as an MP3 file.
+ */
+export function encodeMp3Stream(
+  chunks: Float32Array[],
+  sampleRate: number,
+  silenceMs = 120,
+  bitRate = 128,
+  onProgress?: (idx: number, total: number) => void,
+): ReadableStream<Uint8Array> {
+  const blobUrl = URL.createObjectURL(new Blob([MP3_WORKER_SRC], { type: 'application/javascript' }));
+  const worker = new Worker(blobUrl);
+
+  return new ReadableStream({
+    start(controller) {
+      worker.onmessage = (e) => {
+        if (e.data.type === 'progress') {
+          onProgress?.(e.data.index, e.data.total);
+        } else if (e.data.type === 'chunk') {
+          controller.enqueue(new Uint8Array(e.data.data));
+        } else if (e.data.type === 'done') {
+          controller.close();
+          worker.terminate();
+          URL.revokeObjectURL(blobUrl);
+        }
+      };
+      worker.onerror = (err) => {
+        controller.error(err);
+        worker.terminate();
+        URL.revokeObjectURL(blobUrl);
+      };
+      // MP3 encoding in our worker is currently serial but runs on its own
+      // thread. We could further parallelize it but for mono voice at 24kHz
+      // it's usually fast enough.
+      worker.postMessage({ chunks, sampleRate, bitRate, silenceMs });
+    },
+    cancel() {
+      worker.terminate();
+      URL.revokeObjectURL(blobUrl);
+    }
+  });
+}
+
+/**
+ * Trigger a browser download of a stream as `filename`.
+ * Uses File System Access API (WritableStream) where available for true
+ * streaming, or falls back to collecting chunks into a Blob for older browsers.
+ */
+export async function streamDownload(
+  filename: string,
+  stream: ReadableStream<Uint8Array>
+): Promise<void> {
+  // If File System Access API is available and we are in a secure context
+  if ('showSaveFilePicker' in window && window.isSecureContext) {
+    try {
+      const handle = await (window as any).showSaveFilePicker({
+        suggestedName: filename,
+        types: [{
+          description: 'Audio File',
+          accept: { [filename.endsWith('.mp3') ? 'audio/mpeg' : 'audio/wav']: [filename.slice(filename.lastIndexOf('.'))] },
+        }],
+      });
+      const writable = await handle.createWritable();
+      await stream.pipeTo(writable);
+      return;
+    } catch (e) {
+      if ((e as Error).name === 'AbortError') return;
+      console.warn('[stream] showSaveFilePicker failed, falling back to Blob', e);
+    }
+  }
+
+  // Fallback: collect stream into a single blob.
+  const reader = stream.getReader();
+  const chunks: Uint8Array[] = [];
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    chunks.push(value);
+  }
+  const blob = new Blob(chunks, { type: filename.endsWith('.mp3') ? 'audio/mpeg' : 'audio/wav' });
+  downloadBlob(blob, filename);
+}
+
 
 /**
  * Trigger a browser download of `blob` as `filename` and clean up the

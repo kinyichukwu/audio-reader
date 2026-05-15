@@ -28,6 +28,12 @@ import {
   resumeAll as resumeAllJobs,
   type JobRecord,
 } from './jobs';
+import {
+  getAllDocuments,
+  putDocument,
+  updateProgress as updateLibraryProgress,
+  deleteDocument as deleteLibraryDocument,
+} from './library';
 import Landing from './Landing';
 
 /* ------------------------------------------------------------------ */
@@ -142,9 +148,36 @@ export const Icon: React.FC<{ name: string; className?: string }> = ({ name, cla
 /* App                                                                   */
 /* ==================================================================== */
 export default function App() {
-  const [view, setView] = useState<ViewName>('dashboard');
+  const [view, setView] = useState<ViewName>(() => {
+    return (localStorage.getItem('aa-active-view') as ViewName) || 'dashboard';
+  });
   const [documents, setDocuments] = useState<Document[]>([]);
-  const [activeDocId, setActiveDocId] = useState<string | null>(null);
+  const [activeDocId, setActiveDocId] = useState<string | null>(() => {
+    return localStorage.getItem('aa-active-doc-id');
+  });
+
+  // Load library on boot
+  useEffect(() => {
+    getAllDocuments().then((docs) => {
+      setDocuments(docs);
+      // If we have an activeDocId from localStorage, sync the currentIndex
+      const activeId = localStorage.getItem('aa-active-doc-id');
+      if (activeId) {
+        const doc = docs.find((d) => d.id === activeId);
+        if (doc) setCurrentIndex(doc.lastReadIndex);
+      }
+    }).catch(console.error);
+  }, []);
+
+  // Persist active session state
+  useEffect(() => {
+    if (activeDocId) localStorage.setItem('aa-active-doc-id', activeDocId);
+    else localStorage.removeItem('aa-active-doc-id');
+  }, [activeDocId]);
+
+  useEffect(() => {
+    localStorage.setItem('aa-active-view', view);
+  }, [view]);
   const [settings, setSettings] = useState<Settings>(() => {
     try {
       const raw = localStorage.getItem('aa-settings');
@@ -225,6 +258,17 @@ export default function App() {
   // Legacy (in-browser fallback path) export state — only used if we ever
   // bring back the Vercel/browser-only build. Unused on the local server.
   const exportCancelRef = useRef(false);
+
+  // LAN URL for QR code in Settings — fetched once on mount from /api/health.
+  const [lanUrl, setLanUrl] = useState<string | null>(null);
+  useEffect(() => {
+    const SERVER_BASE: string =
+      (import.meta as any).env?.VITE_KOKORO_SERVER || 'http://localhost:3101';
+    fetch(`${SERVER_BASE}/api/health`)
+      .then((r) => r.json())
+      .then((data) => { if (data.lanUrl) setLanUrl(data.lanUrl); })
+      .catch(() => { /* server not running; leave lanUrl null */ });
+  }, []);
 
   // Subscribe to the jobs store. resumeAll() reconnects any running jobs
   // that were persisted last session — this is what makes "close tab,
@@ -470,6 +514,7 @@ export default function App() {
     setDocuments((docs) =>
       docs.map((d) => (d.id === docId ? { ...d, lastReadIndex: index } : d))
     );
+    updateLibraryProgress(docId, index).catch(console.error);
   };
 
   const playFromIndex = (index: number) => {
@@ -593,6 +638,7 @@ export default function App() {
         addedAt: Date.now(),
       };
       setDocuments(ds => [doc, ...ds]);
+      putDocument(doc).catch(console.error);
       setActiveDocId(id);
       setCurrentIndex(0);
       setView('reader');
@@ -650,6 +696,17 @@ export default function App() {
     setView('reader');
   };
 
+  const handleDeleteDoc = async (id: string) => {
+    if (!confirm('Are you sure you want to delete this document?')) return;
+    if (id === activeDocId) {
+      haltPlayback();
+      setActiveDocId(null);
+      setCurrentIndex(0);
+    }
+    setDocuments(ds => ds.filter(d => d.id !== id));
+    await deleteLibraryDocument(id);
+  };
+
   const updateSettings = (patch: Partial<Settings>) => {
     // Voice changes invalidate cache + reload model (handled in the settings
     // effect). If the user was playing, restart the current sentence once
@@ -660,17 +717,11 @@ export default function App() {
     setSettings((s) => ({ ...s, ...patch }));
     if (voiceChanged && wasPlaying) {
       // Wait for the new voice to load, then resume.
-      // TODO: if the user changes voice a second time or navigates away
-      // while still loading, this interval keeps polling until the 60 s
-      // safety timeout. Consider tracking via activeGenerationId so a new
-      // gesture invalidates the pending resume.
-      const wait = setInterval(() => {
-        if (TTSEngine.getInstance().getStatus() === 'ready') {
-          clearInterval(wait);
-          playFromIndex(currentIndex);
-        }
-      }, 200);
-      setTimeout(() => clearInterval(wait), 60_000); // safety
+      const genId = activeGenerationId.current;
+      loadVoice(patch.voice!).then(() => {
+        if (activeGenerationId.current !== genId) return;
+        playFromIndex(currentIndex);
+      });
     }
   };
 
@@ -888,6 +939,7 @@ export default function App() {
               onUpload={triggerUpload}
               onBrowseLibrary={() => setView('library')}
               onOpenDoc={openDoc}
+              onDeleteDoc={handleDeleteDoc}
               onTogglePlay={togglePlayPause}
               isPlaying={isPlaying}
               activeDocId={activeDocId}
@@ -907,6 +959,7 @@ export default function App() {
             <LibraryView
               documents={documents}
               onOpenDoc={openDoc}
+              onDeleteDoc={handleDeleteDoc}
               onUpload={triggerUpload}
               activeDoc={activeDoc}
               progress={progress}
@@ -951,6 +1004,7 @@ export default function App() {
               onChange={updateSettings}
               modelStatus={modelStatus}
               onDeleteModel={handleDeleteModel}
+              lanUrl={lanUrl}
             />
           )}
         </div>
@@ -1068,15 +1122,26 @@ const JobRow: React.FC<{ job: JobRecord; compact?: boolean }> = ({ job }) => {
             </button>
           )}
           {job.status === 'done' && (
-            <button
-              title="Download WAV"
-              onClick={() => downloadTtsJob(job.id).catch((err) =>
-                alert(`Download failed: ${err.message}`),
-              )}
-              className="w-8 h-8 rounded-full bg-primary text-on-primary flex items-center justify-center hover:scale-[.96] transition-transform"
-            >
-              <Icon name="download" className="text-[16px]" />
-            </button>
+            <>
+              <button
+                title="Download MP3 (10x smaller)"
+                onClick={() => downloadTtsJob(job.id, 'mp3').catch((err) =>
+                  alert(`MP3 Download failed: ${err.message}`),
+                )}
+                className="w-8 h-8 rounded-full bg-secondary text-on-secondary flex items-center justify-center hover:scale-[.96] transition-transform"
+              >
+                <span className="text-[9px] font-bold">MP3</span>
+              </button>
+              <button
+                title="Download WAV (high quality)"
+                onClick={() => downloadTtsJob(job.id, 'wav').catch((err) =>
+                  alert(`WAV Download failed: ${err.message}`),
+                )}
+                className="w-8 h-8 rounded-full bg-primary text-on-primary flex items-center justify-center hover:scale-[.96] transition-transform"
+              >
+                <Icon name="download" className="text-[16px]" />
+              </button>
+            </>
           )}
           <button
             title="Delete job + audio from this device"
@@ -1469,14 +1534,8 @@ const DashboardView: React.FC<{
   activeVoice: VoiceOption;
   onUpload: () => void;
   onBrowseLibrary: () => void;
-  onOpenDoc: (id: string) => void;
-  onTogglePlay: () => void;
-  isPlaying: boolean;
-  activeDocId: string | null;
-  dropActive: boolean;
-  onDragOver: (e: React.DragEvent) => void;
-  onDragLeave: () => void;
   onDrop: (e: React.DragEvent) => void;
+  onDeleteDoc: (id: string) => void;
   install: InstallState | null;
   installDismissed: boolean;
   onDismissInstall: () => void;
@@ -1487,6 +1546,7 @@ const DashboardView: React.FC<{
   onUpload,
   onBrowseLibrary,
   onOpenDoc,
+  onDeleteDoc,
   onTogglePlay,
   isPlaying,
   activeDocId,
@@ -1716,13 +1776,14 @@ const DashboardView: React.FC<{
 const LibraryView: React.FC<{
   documents: Document[];
   onOpenDoc: (id: string) => void;
+  onDeleteDoc: (id: string) => void;
   onUpload: () => void;
   activeDoc: Document | null;
   progress: number;
   minutesLeft: number;
   isPlaying: boolean;
   onTogglePlay: () => void;
-}> = ({ documents, onOpenDoc, onUpload, activeDoc, progress, minutesLeft, isPlaying, onTogglePlay }) => {
+}> = ({ documents, onOpenDoc, onDeleteDoc, onUpload, activeDoc, progress, minutesLeft, isPlaying, onTogglePlay }) => {
   const [sort, setSort] = useState<'recent' | 'az' | 'size'>('recent');
   const sorted = useMemo(() => {
     const docs = [...documents];
@@ -1849,7 +1910,16 @@ const LibraryView: React.FC<{
                     <div className="h-full bg-secondary" style={{ width: `${pct}%` }} />
                   </div>
                 </div>
-                <div className="text-sm font-medium line-clamp-2">{doc.name}</div>
+                <div className="text-sm font-medium line-clamp-2 pr-6 relative">
+                  {doc.name}
+                  <button
+                    onClick={(e) => { e.stopPropagation(); onDeleteDoc(doc.id); }}
+                    className="absolute -right-1 -top-1 w-7 h-7 rounded-full flex items-center justify-center text-on-surface-variant hover:bg-error-container hover:text-on-error-container transition-colors opacity-0 group-hover:opacity-100"
+                    aria-label="Delete document"
+                  >
+                    <Icon name="close" className="text-[16px]" />
+                  </button>
+                </div>
                 <div className="text-[11px] text-on-surface-variant font-label mt-1">
                   Added {formatRelative(doc.addedAt)}
                 </div>
@@ -2284,7 +2354,8 @@ const SettingsView: React.FC<{
   onChange: (patch: Partial<Settings>) => void;
   modelStatus: ModelStatus;
   onDeleteModel: () => void;
-}> = ({ settings, onChange, modelStatus, onDeleteModel }) => {
+  lanUrl?: string | null;
+}> = ({ settings, onChange, modelStatus, onDeleteModel, lanUrl }) => {
   const [confirmDelete, setConfirmDelete] = React.useState(false);
   const statusLabel: Record<ModelStatus, string> = {
     idle:         'Not downloaded',
@@ -2305,6 +2376,24 @@ const SettingsView: React.FC<{
         <h2 className="text-2xl md:text-4xl font-headline font-bold tracking-tight">Preferences</h2>
         <p className="text-on-surface-variant mt-2 text-sm md:text-base">Tailor your auditory experience and reading interface.</p>
       </div>
+
+      {/* Network access / QR code */}
+      {lanUrl && (
+        <div className="rounded-2xl bg-surface-container-lowest p-4 shadow-ambient">
+          <div className="font-label text-sm font-semibold mb-3">Open on another device</div>
+          <div className="flex items-center gap-4">
+            <img
+              src={`https://api.qrserver.com/v1/create-qr-code/?size=160x160&data=${encodeURIComponent(lanUrl)}`}
+              alt="QR code"
+              className="w-[120px] h-[120px] rounded-lg"
+            />
+            <div>
+              <p className="text-xs text-on-surface-variant font-label mb-1">Scan from your phone</p>
+              <p className="text-sm font-mono break-all">{lanUrl}</p>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Voice preferences */}
       <section className="grid grid-cols-12 gap-6 items-start">
