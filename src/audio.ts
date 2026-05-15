@@ -125,7 +125,7 @@ self.onmessage = function(e) {
  * Worker for MP3 encoding. Uses lamejs (loaded via CDN for PWA portability).
  */
 const MP3_WORKER_SRC = `
-self.importScripts('https://cdnjs.cloudflare.com/ajax/libs/lamejs/1.2.1/lame.min.js');
+self.importScripts('/lamejs/lame.min.js');
 
 self.onmessage = function(e) {
   const { chunks, sampleRate, bitRate, silenceMs } = e.data;
