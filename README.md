@@ -195,7 +195,12 @@ Switch voices in the **Settings** view or from the Audio Curator panel while rea
 ## Roadmap
 
 - [x] PWA — installable on iOS, Android, and desktop
-- [ ] IndexedDB persistence — library survives page reloads
+- [ ] Library persistence (biggest gap — page refresh wipes everything)
+- [ ] MP3 export (170 MB WAV → 17 MB MP3)
+- [ ] Fix the voice-change race condition (TODO in App.tsx)
+- [ ] Streaming download (start downloading while encoding, not after)
+- [ ] QR code / zero-config local network for phone access
+- [ ] Tests for the job state machine (jobs.ts coverage)
 - [ ] Client-side TTS via WebGPU — eliminate the Node server, works fully offline
 - [ ] Local AI summaries per chapter
 

@@ -47,7 +47,7 @@
  * happy path (server stays up) is by far the common case.
  */
 
-import { concatPcm, encodeWav, downloadBlob, filenameFromPdfName } from './audio';
+import { encodeWavFromChunks, downloadBlob, filenameFromPdfName } from './audio';
 
 /* ------------------------------------------------------------------ */
 /* Types                                                               */
@@ -662,8 +662,7 @@ export async function downloadJob(id: string, sentenceGapMs = 150): Promise<void
   if (!job) throw new Error('job not found');
   const pcms = await getAllPcm(id);
   if (pcms.length === 0) throw new Error('No audio stored for this job yet.');
-  const combined = concatPcm(pcms, job.sampleRate, sentenceGapMs);
-  const blob = encodeWav(combined, job.sampleRate);
+  const blob = await encodeWavFromChunks(pcms, job.sampleRate, sentenceGapMs);
   downloadBlob(blob, filenameFromPdfName(job.pdfName, '.wav'));
 }
 
@@ -676,8 +675,7 @@ export async function assembleWav(id: string, sentenceGapMs = 150): Promise<Blob
   if (!job) throw new Error('job not found');
   const pcms = await getAllPcm(id);
   if (pcms.length === 0) throw new Error('No audio stored.');
-  const combined = concatPcm(pcms, job.sampleRate, sentenceGapMs);
-  return encodeWav(combined, job.sampleRate);
+  return encodeWavFromChunks(pcms, job.sampleRate, sentenceGapMs);
 }
 
 /** Count of PCM rows stored for a job — used by UI to show "audio on disk". */

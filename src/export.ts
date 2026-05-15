@@ -19,7 +19,7 @@
  *     native-player support. Swap in lamejs if file size matters.
  */
 import { TTSEngine, normalizeVoiceId, KOKORO_SAMPLE_RATE, type VoiceId } from './tts';
-import { concatPcm, encodeWav, downloadBlob, filenameFromPdfName } from './audio';
+import { encodeWavFromChunks, downloadBlob, filenameFromPdfName } from './audio';
 
 export interface ExportProgress {
   /** Sentences completed so far. */
@@ -133,14 +133,14 @@ export async function exportDocumentAudio(opts: ExportOptions): Promise<ExportRe
     throw new Error('No audio was generated.');
   }
 
-  const combined = concatPcm(pcmChunks, KOKORO_SAMPLE_RATE, sentenceGapMs);
-  const blob = encodeWav(combined, KOKORO_SAMPLE_RATE);
+  const blob = await encodeWavFromChunks(pcmChunks, KOKORO_SAMPLE_RATE, sentenceGapMs);
   const filename = filenameFromPdfName(pdfName, '.wav');
+  const durationSeconds = (blob.size - 44) / 2 / KOKORO_SAMPLE_RATE;
 
   return {
     blob,
     filename,
-    durationSeconds: combined.length / KOKORO_SAMPLE_RATE,
+    durationSeconds,
     sizeBytes: blob.size,
     cancelled,
   };

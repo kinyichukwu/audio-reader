@@ -61,12 +61,12 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT || 3101);
 const MODEL_ID = 'onnx-community/Kokoro-82M-v1.0-ONNX';
 const DTYPE = process.env.DTYPE || 'q8';
-// Default 5 workers on a 10-core machine. Each worker holds ~85 MB of q8
-// weights + runtime buffers (~150 MB resident). 5 × 150 = 750 MB — fine on
-// any 16 GB+ machine. Scales linearly with throughput up to `physicalCores`.
-// Override with WORKER_COUNT=N.
+// Default workers = all logical CPUs, capped at 10 (each carries ~150 MB
+// resident). On a 10-core machine that's 10 workers / 1.5 GB — fine on any
+// 16 GB+ machine. Override with WORKER_COUNT=N (e.g. WORKER_COUNT=4 on
+// RAM-limited devices).
 const WORKER_COUNT = Number(
-    process.env.WORKER_COUNT || Math.min(5, Math.max(1, (os.cpus().length || 4) - 1)),
+    process.env.WORKER_COUNT || Math.min(10, Math.max(1, os.cpus().length || 4)),
 );
 
 console.log(`========================================`);
