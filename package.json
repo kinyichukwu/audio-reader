@@ -17,7 +17,6 @@
     "postinstall": "npm --prefix server install --no-audit --no-fund"
   },
   "dependencies": {
-    "@anthropic-ai/sdk": "^0.96.0",
     "kokoro-js": "^1.2.1",
     "lucide-react": "^0.475.0",
     "pdfjs-dist": "^4.0.379",

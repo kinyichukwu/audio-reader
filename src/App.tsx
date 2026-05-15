@@ -44,6 +44,7 @@ import {
   putSummary,
   deleteSummary,
 } from './summaries';
+import { extractiveSummarize, pickTopN } from './summarize';
 import Landing from './Landing';
 
 /* ------------------------------------------------------------------ */
@@ -75,7 +76,6 @@ interface Settings {
   autoScroll: boolean;
   preferredFormat: 'wav' | 'mp3';
   ttsBackend: TTSBackendMode;
-  anthropicApiKey: string;
 }
 
 const VOICES: VoiceOption[] = PIPER_VOICES.map((v) => ({
@@ -100,7 +100,6 @@ const DEFAULT_SETTINGS: Settings = {
   autoScroll: true,
   preferredFormat: 'wav',
   ttsBackend: 'auto',
-  anthropicApiKey: '',
 };
 
 const NAV_ITEMS: Array<{ id: ViewName; label: string; icon: string }> = [
@@ -1092,9 +1091,7 @@ export default function App() {
       {showSummaryPanel && activeDoc && (
         <AISummaryPanel
           doc={activeDoc}
-          apiKey={settings.anthropicApiKey}
           onClose={() => setShowSummaryPanel(false)}
-          onGoToSettings={() => { setShowSummaryPanel(false); setView('settings'); }}
         />
       )}
     </div>
@@ -2830,43 +2827,6 @@ const SettingsView: React.FC<{
       </section>
 
       {/* AI Summary */}
-      <section className="grid grid-cols-12 gap-6 items-start">
-        <div className="col-span-12 md:col-span-4">
-          <h3 className="font-headline font-semibold">AI Summary</h3>
-          <p className="text-sm text-on-surface-variant mt-2 font-label">
-            Generate structured summaries of your documents using Claude AI. Summaries are cached locally and only generated once per document.
-          </p>
-        </div>
-        <div className="col-span-12 md:col-span-8 bg-surface-container-low rounded-2xl p-6 space-y-4">
-          <div>
-            <div className="text-[10px] tracking-widest uppercase font-label text-on-surface-variant mb-2">
-              Anthropic API Key
-            </div>
-            <input
-              type="password"
-              value={settings.anthropicApiKey}
-              onChange={e => onChange({ anthropicApiKey: e.target.value })}
-              placeholder="sk-ant-…"
-              autoComplete="off"
-              spellCheck={false}
-              className="w-full bg-surface-container rounded-xl px-4 py-2.5 font-label text-sm outline-none focus:ring-2 focus:ring-secondary/40 placeholder:text-on-surface-variant/50 transition"
-            />
-            <p className="text-xs text-on-surface-variant font-label mt-2">
-              Get a key at{' '}
-              <a
-                href="https://console.anthropic.com"
-                target="_blank"
-                rel="noopener noreferrer"
-                className="text-secondary underline"
-              >
-                console.anthropic.com
-              </a>
-              . Your key is stored only in this browser and never leaves your device.
-            </p>
-          </div>
-        </div>
-      </section>
-
       {/* About / local */}
       <section className="grid grid-cols-12 gap-6 items-start">
         <div className="col-span-12 md:col-span-4">
@@ -2960,118 +2920,69 @@ const MiniPlayer: React.FC<{
 };
 
 /* ==================================================================== */
-/* AI Summary Panel                                                      */
+/* Summary Panel — local, offline, no API key needed                    */
 /* ==================================================================== */
 type SummaryState =
-  | { kind: 'idle' }
-  | { kind: 'loading'; text: string }
-  | { kind: 'done'; text: string; generatedAt: number }
+  | { kind: 'loading' }
+  | { kind: 'done'; sentences: string[]; totalSentences: number; totalWords: number; generatedAt: number }
   | { kind: 'error'; message: string };
 
 const AISummaryPanel: React.FC<{
   doc: Document;
-  apiKey: string;
   onClose: () => void;
-  onGoToSettings: () => void;
-}> = ({ doc, apiKey, onClose, onGoToSettings }) => {
-  const [state, setState] = React.useState<SummaryState>({ kind: 'idle' });
-  const abortRef = React.useRef<AbortController | null>(null);
+}> = ({ doc, onClose }) => {
+  const [state, setState] = React.useState<SummaryState>({ kind: 'loading' });
 
-  // On mount: check cache, then auto-start if key present
-  React.useEffect(() => {
-    let mounted = true;
-    getSummary(doc.id).then((cached) => {
-      if (!mounted) return;
-      if (cached) {
-        setState({ kind: 'done', text: cached.summary, generatedAt: cached.generatedAt });
-      } else if (apiKey) {
-        // auto-generate on first open
-        startGeneration(apiKey, false);
-      }
-    }).catch(() => {
-      if (mounted && apiKey) startGeneration(apiKey, false);
-    });
-    return () => { mounted = false; };
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  const generate = React.useCallback(async (isRegenerate: boolean) => {
+    if (isRegenerate) await deleteSummary(doc.id).catch(() => {});
+    setState({ kind: 'loading' });
 
-  // Cleanup any running stream on unmount
-  React.useEffect(() => {
-    return () => { abortRef.current?.abort(); };
-  }, []);
-
-  const startGeneration = React.useCallback(async (key: string, isRegenerate: boolean) => {
-    if (isRegenerate) {
-      await deleteSummary(doc.id).catch(() => {});
-    }
-
-    abortRef.current?.abort();
-    const controller = new AbortController();
-    abortRef.current = controller;
-
-    setState({ kind: 'loading', text: '' });
-
-    // Build prompt text — join all sentences, truncate to ~6000 words
-    const fullText = doc.textChunks.join(' ').replace(/\s+/g, ' ').trim();
-    const words = fullText.split(' ');
-    const truncated = words.length > 6000 ? words.slice(0, 6000).join(' ') + '…' : fullText;
-
-    const prompt = `You are summarizing a document for an audio reader app. The user is listening to this document.
-
-Provide a structured summary with:
-1. A 2-3 sentence overview
-2. Key topics covered (bullet points)
-3. Main takeaways (bullet points)
-
-Keep the total summary under 300 words. Be direct and informative.
-
-Document text:
-${truncated}`;
+    // Yield to the browser paint so the spinner shows before we crunch
+    await new Promise(r => setTimeout(r, 30));
 
     try {
-      // Dynamic import so the SDK only loads when actually needed
-      const Anthropic = (await import('@anthropic-ai/sdk')).default;
-      const client = new Anthropic({ apiKey: key, dangerouslyAllowBrowser: true });
+      const topN = pickTopN(doc.textChunks.length);
+      const { selected, totalSentences, totalWords } =
+        extractiveSummarize(doc.textChunks, topN);
 
-      let accumulated = '';
-      const stream = client.messages.stream({
-        model: 'claude-haiku-4-5-20251001',
-        max_tokens: 1024,
-        messages: [{ role: 'user', content: prompt }],
-      });
-
-      for await (const event of stream) {
-        if (controller.signal.aborted) return;
-        if (
-          event.type === 'content_block_delta' &&
-          event.delta.type === 'text_delta'
-        ) {
-          accumulated += event.delta.text;
-          setState({ kind: 'loading', text: accumulated });
-        }
-      }
-
-      if (controller.signal.aborted) return;
-
+      const summary = selected.join(' ');
       const generatedAt = Date.now();
-      setState({ kind: 'done', text: accumulated, generatedAt });
-      putSummary({ docId: doc.id, summary: accumulated, generatedAt }).catch(console.error);
+      putSummary({ docId: doc.id, summary, generatedAt }).catch(console.error);
+      setState({ kind: 'done', sentences: selected, totalSentences, totalWords, generatedAt });
     } catch (err) {
-      if (controller.signal.aborted) return;
-      const message = err instanceof Error ? err.message : 'Unknown error';
-      setState({ kind: 'error', message });
+      setState({ kind: 'error', message: err instanceof Error ? err.message : String(err) });
     }
   }, [doc]);
 
-  const handleRegenerate = () => {
-    if (!apiKey) return;
-    startGeneration(apiKey, true);
-  };
+  // On mount: try cache first, otherwise generate
+  React.useEffect(() => {
+    let active = true;
+    getSummary(doc.id).then(cached => {
+      if (!active) return;
+      if (cached) {
+        // Re-split the cached string back into sentence array for display
+        const topN = pickTopN(doc.textChunks.length);
+        const { totalSentences, totalWords } =
+          extractiveSummarize(doc.textChunks, topN);
+        setState({
+          kind: 'done',
+          sentences: [cached.summary],   // stored as joined string
+          totalSentences,
+          totalWords,
+          generatedAt: cached.generatedAt,
+        });
+      } else {
+        generate(false);
+      }
+    }).catch(() => generate(false));
+    return () => { active = false; };
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
-  const formatDate = (ts: number) => {
-    const d = new Date(ts);
-    return d.toLocaleDateString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
-  };
+  const formatDate = (ts: number) =>
+    new Date(ts).toLocaleDateString(undefined, {
+      month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit',
+    });
 
   return (
     <>
@@ -3086,7 +2997,7 @@ ${truncated}`;
       <aside
         className="fixed right-0 top-0 h-full w-full max-w-[480px] bg-surface z-50 flex flex-col shadow-2xl"
         role="dialog"
-        aria-label="AI Summary"
+        aria-label="Summary"
         style={{ animation: 'slideInRight 220ms ease-out' }}
       >
         {/* Header */}
@@ -3095,16 +3006,16 @@ ${truncated}`;
             <Icon name="auto_awesome" className="text-[18px] text-secondary" />
           </div>
           <div className="flex-1 min-w-0">
-            <div className="font-headline font-semibold text-sm">AI Summary</div>
+            <div className="font-headline font-semibold text-sm">Key Passages</div>
             <div className="text-[11px] text-on-surface-variant font-label truncate">
               {doc.name.replace(/\.pdf$/i, '')}
             </div>
           </div>
           <div className="flex items-center gap-1 shrink-0">
-            {state.kind === 'done' && apiKey && (
+            {state.kind === 'done' && (
               <button
-                onClick={handleRegenerate}
-                title="Regenerate summary"
+                onClick={() => generate(true)}
+                title="Regenerate"
                 className="w-8 h-8 rounded-full flex items-center justify-center text-on-surface-variant hover:bg-surface-container transition-colors"
               >
                 <Icon name="refresh" className="text-[18px]" />
@@ -3112,7 +3023,7 @@ ${truncated}`;
             )}
             <button
               onClick={onClose}
-              aria-label="Close summary panel"
+              aria-label="Close"
               className="w-8 h-8 rounded-full flex items-center justify-center text-on-surface-variant hover:bg-surface-container transition-colors"
             >
               <Icon name="close" className="text-[20px]" />
@@ -3121,89 +3032,72 @@ ${truncated}`;
         </div>
 
         {/* Body */}
-        <div className="flex-1 overflow-y-auto p-5 space-y-4">
-          {!apiKey ? (
-            /* No API key */
-            <div className="flex flex-col items-center justify-center text-center gap-4 py-12">
-              <div className="w-14 h-14 rounded-2xl bg-surface-container-low flex items-center justify-center">
-                <Icon name="key" className="text-[28px] text-on-surface-variant" />
-              </div>
-              <div>
-                <div className="font-headline font-semibold text-base">API key required</div>
-                <p className="text-sm text-on-surface-variant font-label mt-1 leading-relaxed max-w-xs">
-                  Add your Anthropic API key in Settings to use AI summaries.
-                </p>
-              </div>
-              <button
-                onClick={onGoToSettings}
-                className="mt-2 px-5 py-2.5 bg-secondary text-on-secondary rounded-full font-label text-sm font-semibold hover:scale-[.98] transition-transform"
+        <div className="flex-1 overflow-y-auto p-5">
+          {state.kind === 'loading' && (
+            <div className="flex items-center gap-3 py-12 justify-center text-on-surface-variant">
+              <span
+                className="material-symbols-outlined text-[20px]"
+                style={{ animation: 'spin 1.4s linear infinite' }}
               >
-                Open Settings
-              </button>
+                progress_activity
+              </span>
+              <span className="text-sm font-label">Extracting key passages…</span>
             </div>
-          ) : state.kind === 'idle' ? (
-            /* Idle — should auto-start, but just in case */
-            <div className="flex items-center justify-center py-12">
+          )}
+
+          {state.kind === 'error' && (
+            <div className="flex flex-col items-center justify-center text-center gap-4 py-12">
+              <Icon name="error_outline" className="text-[32px] text-error" />
+              <p className="text-sm text-on-surface-variant font-label max-w-xs">{state.message}</p>
               <button
-                onClick={() => startGeneration(apiKey, false)}
+                onClick={() => generate(false)}
                 className="px-5 py-2.5 bg-secondary text-on-secondary rounded-full font-label text-sm font-semibold"
-              >
-                Generate Summary
-              </button>
-            </div>
-          ) : state.kind === 'error' ? (
-            /* Error state */
-            <div className="flex flex-col items-center justify-center text-center gap-4 py-12">
-              <div className="w-14 h-14 rounded-2xl bg-error-container/30 flex items-center justify-center">
-                <Icon name="error_outline" className="text-[28px] text-error" />
-              </div>
-              <div>
-                <div className="font-headline font-semibold text-base">Generation failed</div>
-                <p className="text-sm text-on-surface-variant font-label mt-1 max-w-xs break-words">
-                  {state.message}
-                </p>
-              </div>
-              <button
-                onClick={handleRegenerate}
-                className="mt-2 px-5 py-2.5 bg-secondary text-on-secondary rounded-full font-label text-sm font-semibold hover:scale-[.98] transition-transform"
               >
                 Retry
               </button>
             </div>
-          ) : (
-            /* Loading or done — show text */
-            <div>
-              {state.kind === 'loading' && (
-                <div className="flex items-center gap-2 mb-4">
-                  <span
-                    className="material-symbols-outlined text-[16px] text-secondary"
-                    style={{ animation: 'spin 1.4s linear infinite' }}
+          )}
+
+          {state.kind === 'done' && (
+            <div className="space-y-4">
+              {/* Meta row */}
+              <div className="flex items-center gap-2 text-[11px] font-label text-on-surface-variant">
+                <Icon name="check_circle" className="text-[14px] text-secondary" />
+                <span>
+                  {state.sentences.length === 1
+                    ? `Extracted from ${state.totalSentences} sentences · ${state.totalWords.toLocaleString()} words`
+                    : `${state.sentences.length} of ${state.totalSentences} sentences · ${state.totalWords.toLocaleString()} words total`}
+                </span>
+                <span className="ml-auto">{formatDate(state.generatedAt)}</span>
+              </div>
+
+              {/* Offline badge */}
+              <div className="flex items-center gap-1.5 text-[10px] font-label text-on-surface-variant/60">
+                <Icon name="lock" className="text-[12px]" />
+                <span>Extracted locally · no data leaves your device</span>
+              </div>
+
+              {/* Sentences */}
+              <div className="space-y-3">
+                {state.sentences.map((sentence, i) => (
+                  <div
+                    key={i}
+                    className="flex gap-3 items-start bg-surface-container-low rounded-xl p-3"
                   >
-                    progress_activity
-                  </span>
-                  <span className="text-xs font-label text-on-surface-variant">Generating…</span>
-                </div>
-              )}
-              {state.kind === 'done' && (
-                <div className="flex items-center gap-2 mb-4">
-                  <Icon name="check_circle" className="text-[16px] text-secondary" />
-                  <span className="text-xs font-label text-on-surface-variant">
-                    Generated {formatDate(state.generatedAt)}
-                  </span>
-                </div>
-              )}
-              <div className="prose-sm text-on-surface font-body leading-relaxed whitespace-pre-wrap text-sm">
-                {state.text}
-                {state.kind === 'loading' && (
-                  <span className="inline-block w-1.5 h-4 bg-secondary rounded-sm align-text-bottom ml-0.5 animate-pulse" />
-                )}
+                    <span className="text-[10px] font-label text-on-surface-variant/50 mt-0.5 shrink-0 w-4 text-right">
+                      {i + 1}
+                    </span>
+                    <p className="text-sm text-on-surface font-body leading-relaxed">
+                      {sentence}
+                    </p>
+                  </div>
+                ))}
               </div>
             </div>
           )}
         </div>
       </aside>
 
-      {/* Slide-in keyframe */}
       <style>{`
         @keyframes slideInRight {
           from { transform: translateX(100%); }
