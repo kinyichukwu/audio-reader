@@ -27,6 +27,8 @@ import {
   listJobs,
   subscribe as subscribeJobs,
   resumeAll as resumeAllJobs,
+  totalStoredBytes,
+  clearTerminalJobs,
   type JobRecord,
 } from './jobs';
 import {
@@ -64,6 +66,7 @@ interface Settings {
   speed: number;
   highlightColor: string;
   autoScroll: boolean;
+  preferredFormat: 'wav' | 'mp3';
 }
 
 const VOICES: VoiceOption[] = PIPER_VOICES.map((v) => ({
@@ -86,6 +89,7 @@ const DEFAULT_SETTINGS: Settings = {
   speed: 1,
   highlightColor: 'rgba(248,160,16,0.28)',
   autoScroll: true,
+  preferredFormat: 'wav',
 };
 
 const NAV_ITEMS: Array<{ id: ViewName; label: string; icon: string }> = [
@@ -255,6 +259,7 @@ export default function App() {
   // browser save exactly once.
   const [jobsTick, setJobsTick] = useState(0); // bump when store notifies
   const [primaryJobId, setPrimaryJobId] = useState<string | null>(null);
+  const [storedMb, setStoredMb] = useState<number>(0);
   const downloadedRef = useRef<Set<string>>(new Set());
   // Legacy (in-browser fallback path) export state — only used if we ever
   // bring back the Vercel/browser-only build. Unused on the local server.
@@ -287,6 +292,11 @@ export default function App() {
     [jobs, primaryJobId],
   );
 
+  // Refresh stored-MB counter whenever the jobs store ticks.
+  useEffect(() => {
+    totalStoredBytes().then(b => setStoredMb(b / 1024 / 1024)).catch(() => {});
+  }, [jobsTick]);
+
   // Auto-download when a running job finishes — once per job-id.
   useEffect(() => {
     for (const j of jobs) {
@@ -294,12 +304,12 @@ export default function App() {
         downloadedRef.current.add(j.id);
         // Fire-and-forget; downloadJob re-opens a transaction to IDB, so
         // this is safe outside the render loop.
-        downloadTtsJob(j.id).catch((err) => {
+        downloadTtsJob(j.id, settings.preferredFormat).catch((err) => {
           console.warn('[jobs] downloadJob failed', err);
         });
       }
     }
-  }, [jobs]);
+  }, [jobs, settings.preferredFormat]);
 
   // `exporting` / `exportProgress` shape kept for the existing ExportAudioCard
   // so its inline progress UI continues to work unchanged. Derived live from
@@ -1006,6 +1016,8 @@ export default function App() {
               modelStatus={modelStatus}
               onDeleteModel={handleDeleteModel}
               lanUrl={lanUrl}
+              storedMb={storedMb}
+              hasTerminalJobs={jobs.some(j => ['done', 'cancelled', 'error'].includes(j.status))}
             />
           )}
         </div>
@@ -2372,7 +2384,9 @@ const SettingsView: React.FC<{
   modelStatus: ModelStatus;
   onDeleteModel: () => void;
   lanUrl?: string | null;
-}> = ({ settings, onChange, modelStatus, onDeleteModel, lanUrl }) => {
+  storedMb: number;
+  hasTerminalJobs: boolean;
+}> = ({ settings, onChange, modelStatus, onDeleteModel, lanUrl, storedMb, hasTerminalJobs }) => {
   const [confirmDelete, setConfirmDelete] = React.useState(false);
   const statusLabel: Record<ModelStatus, string> = {
     idle:         'Not downloaded',
@@ -2467,6 +2481,27 @@ const SettingsView: React.FC<{
               onChange={e => onChange({ speed: parseFloat(e.target.value) })}
               className="scrubber w-full"
             />
+          </div>
+
+          <div>
+            <div className="text-[10px] tracking-widest uppercase font-label text-on-surface-variant mb-2">
+              Auto-download format
+            </div>
+            <div className="flex bg-surface-container-lowest rounded-full p-1">
+              {(['wav', 'mp3'] as const).map(fmt => (
+                <button
+                  key={fmt}
+                  onClick={() => onChange({ preferredFormat: fmt })}
+                  className={`flex-1 py-1.5 rounded-full font-label text-xs transition-colors ${
+                    settings.preferredFormat === fmt
+                      ? 'bg-secondary text-on-secondary font-semibold'
+                      : 'text-on-surface-variant hover:text-on-surface'
+                  }`}
+                >
+                  {fmt === 'wav' ? 'WAV (lossless)' : 'MP3 (10× smaller)'}
+                </button>
+              ))}
+            </div>
           </div>
         </div>
       </section>
@@ -2607,6 +2642,30 @@ const SettingsView: React.FC<{
                 Remove cached voices from device
               </button>
             )
+          )}
+        </div>
+      </section>
+
+      {/* Audio Storage */}
+      <section className="grid grid-cols-12 gap-6 items-start">
+        <div className="col-span-12 md:col-span-4">
+          <h3 className="font-headline font-semibold">Audio Storage</h3>
+          <p className="text-sm text-on-surface-variant mt-2 font-label">
+            Synthesized audio is stored in IndexedDB on this device. Clearing finished jobs frees the space immediately.
+          </p>
+        </div>
+        <div className="col-span-12 md:col-span-8 bg-surface-container-low rounded-2xl p-6 space-y-4">
+          <div className="text-sm text-on-surface-variant font-label">
+            Audio stored on this device:{' '}
+            <span className="font-semibold text-on-surface">{storedMb.toFixed(1)} MB</span>
+          </div>
+          {hasTerminalJobs && (
+            <button
+              onClick={() => clearTerminalJobs().catch(console.error)}
+              className="bg-error-container text-on-error-container rounded-full px-4 py-2 text-sm font-label hover:opacity-80 transition-opacity"
+            >
+              Clear done jobs
+            </button>
           )}
         </div>
       </section>

@@ -704,3 +704,31 @@ export async function storedPcmCount(id: string): Promise<number> {
     r.onerror = () => reject(r.error);
   }));
 }
+
+/** Approximate stored audio size in bytes across all jobs. */
+export async function totalStoredBytes(): Promise<number> {
+  return idbTx(STORE_PCM, 'readonly', (tx) =>
+    new Promise<number>((resolve, reject) => {
+      const store = tx.objectStore(STORE_PCM);
+      let total = 0;
+      const cur = store.openCursor();
+      cur.onsuccess = () => {
+        const c = cur.result;
+        if (!c) { resolve(total); return; }
+        const v = c.value as { pcm: ArrayBuffer };
+        total += v.pcm.byteLength;
+        c.continue();
+      };
+      cur.onerror = () => reject(cur.error);
+    }),
+  );
+}
+
+/** Delete all jobs that are in a terminal state (done, cancelled, error). */
+export async function clearTerminalJobs(): Promise<void> {
+  const all = await allJobs();
+  const terminal: JobRecord[] = all.filter(
+    j => j.status === 'done' || j.status === 'cancelled' || j.status === 'error',
+  );
+  await Promise.all(terminal.map(j => deleteJob(j.id)));
+}
