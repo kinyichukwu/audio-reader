@@ -1070,6 +1070,7 @@ const JobsPanel: React.FC<{ compact?: boolean }> = ({ compact = false }) => {
 };
 
 const JobRow: React.FC<{ job: JobRecord; compact?: boolean }> = ({ job }) => {
+  const [mp3Progress, setMp3Progress] = React.useState<number | null>(null);
   const pct = Math.round(
     (job.completedCount / Math.max(1, job.totalSentences)) * 100,
   );
@@ -1125,13 +1126,28 @@ const JobRow: React.FC<{ job: JobRecord; compact?: boolean }> = ({ job }) => {
           {job.status === 'done' && (
             <>
               <button
-                title="Download MP3 (10x smaller)"
-                onClick={() => downloadTtsJob(job.id, 'mp3').catch((err) =>
-                  alert(`MP3 Download failed: ${err.message}`),
-                )}
-                className="w-8 h-8 rounded-full bg-secondary text-on-secondary flex items-center justify-center hover:scale-[.96] transition-transform"
+                title={mp3Progress !== null ? `Encoding… ${mp3Progress}%` : 'Download MP3 (10x smaller)'}
+                disabled={mp3Progress !== null}
+                onClick={() => {
+                  setMp3Progress(0);
+                  downloadTtsJob(job.id, 'mp3', 150, (pct) => setMp3Progress(pct))
+                    .catch((err) => alert(`MP3 Download failed: ${err.message}`))
+                    .finally(() => setMp3Progress(null));
+                }}
+                className="w-8 h-8 rounded-full bg-secondary text-on-secondary flex items-center justify-center hover:scale-[.96] transition-transform disabled:opacity-60 disabled:cursor-wait disabled:scale-100 relative overflow-hidden"
               >
-                <span className="text-[9px] font-bold">MP3</span>
+                {mp3Progress !== null ? (
+                  <>
+                    {/* progress fill bar behind the label */}
+                    <span
+                      className="absolute inset-0 bg-black/20 origin-left transition-transform"
+                      style={{ transform: `scaleX(${mp3Progress / 100})` }}
+                    />
+                    <span className="relative text-[9px] font-bold">{mp3Progress}%</span>
+                  </>
+                ) : (
+                  <span className="text-[9px] font-bold">MP3</span>
+                )}
               </button>
               <button
                 title="Download WAV (high quality)"

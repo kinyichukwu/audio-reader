@@ -667,6 +667,7 @@ export async function downloadJob(
   id: string,
   format: 'wav' | 'mp3' = 'wav',
   sentenceGapMs = 150,
+  onProgress?: (pct: number) => void,
 ): Promise<void> {
   const job = cache.get(id);
   if (!job) throw new Error('job not found');
@@ -675,7 +676,8 @@ export async function downloadJob(
 
   const filename = filenameFromPdfName(job.pdfName, format === 'mp3' ? '.mp3' : '.wav');
   const stream = format === 'mp3'
-    ? encodeMp3Stream(pcms, job.sampleRate, sentenceGapMs)
+    ? encodeMp3Stream(pcms, job.sampleRate, sentenceGapMs, 128,
+        onProgress ? (idx, total) => onProgress(Math.round((idx / total) * 100)) : undefined)
     : encodeWavStream(pcms, job.sampleRate, sentenceGapMs);
 
   await streamDownload(filename, stream);
