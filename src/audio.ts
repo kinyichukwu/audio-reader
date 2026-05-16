@@ -124,8 +124,12 @@ self.onmessage = function(e) {
 /**
  * Worker for MP3 encoding. Uses lamejs (loaded via CDN for PWA portability).
  */
-const MP3_WORKER_SRC = `
-self.importScripts('/lamejs/lame.min.js');
+// Worker source is a function so `origin` is baked in at call time.
+// importScripts() with a bare path like '/lamejs/lame.min.js' resolves
+// against the blob URL's opaque origin in modern browsers and fails with
+// "The URL is invalid". Using the full absolute URL fixes it.
+const buildMp3WorkerSrc = (origin: string) => `
+self.importScripts('${origin}/lamejs/lame.min.js');
 
 self.onmessage = function(e) {
   const { chunks, sampleRate, bitRate, silenceMs } = e.data;
@@ -356,7 +360,7 @@ export async function encodeMp3FromChunks(
   onProgress?: (idx: number, total: number) => void,
 ): Promise<Blob> {
   const blobUrl = URL.createObjectURL(
-    new Blob([MP3_WORKER_SRC], { type: 'application/javascript' }),
+    new Blob([buildMp3WorkerSrc(self.location.origin)], { type: 'application/javascript' }),
   );
   const worker = new Worker(blobUrl);
 
@@ -399,7 +403,7 @@ export function encodeMp3Stream(
   bitRate = 128,
   onProgress?: (idx: number, total: number) => void,
 ): ReadableStream<Uint8Array> {
-  const blobUrl = URL.createObjectURL(new Blob([MP3_WORKER_SRC], { type: 'application/javascript' }));
+  const blobUrl = URL.createObjectURL(new Blob([buildMp3WorkerSrc(self.location.origin)], { type: 'application/javascript' }));
   const worker = new Worker(blobUrl);
 
   return new ReadableStream({
