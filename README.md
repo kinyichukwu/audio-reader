@@ -195,14 +195,20 @@ Switch voices in the **Settings** view or from the Audio Curator panel while rea
 ## Roadmap
 
 - [x] PWA — installable on iOS, Android, and desktop
-- [ ] Library persistence (biggest gap — page refresh wipes everything)
-- [ ] MP3 export (170 MB WAV → 17 MB MP3)
-- [ ] Fix the voice-change race condition (TODO in App.tsx)
-- [ ] Streaming download (start downloading while encoding, not after)
-- [ ] QR code / zero-config local network for phone access
-- [ ] Tests for the job state machine (jobs.ts coverage)
-- [ ] Client-side TTS via WebGPU — eliminate the Node server, works fully offline
-- [ ] Local AI summaries per chapter
+- [x] Library persistence — IndexedDB-backed across refreshes
+- [x] MP3 export — 10× smaller than WAV, encoded in-browser via lamejs
+- [x] Voice-change race condition — generation-ID guards on all async cache writes
+- [x] Streaming download — WAV streams to disk as synthesis progresses
+- [x] QR code — scan from phone to open on any device on the same network
+- [x] Job state machine tests — vitest suite with full state-transition coverage
+- [x] WebGPU backend selector — choose server or in-browser engine from Settings
+- [x] Key Passages — offline TF-IDF extractive summary panel in the reader
+
+### Possible next steps
+- [ ] Client-side TTS quality improvements (WebGPU fp16 vs q8 comparison)
+- [ ] Bookmarks / highlights saved per document
+- [ ] Chapter/heading detection for structured navigation
+- [ ] Export to podcast feed (RSS + MP3)
 
 ---
 

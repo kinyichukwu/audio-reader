@@ -2945,9 +2945,9 @@ const AISummaryPanel: React.FC<{
       const { selected, totalSentences, totalWords } =
         extractiveSummarize(doc.textChunks, topN);
 
-      const summary = selected.join(' ');
+      const summary = selected.join('\n');
       const generatedAt = Date.now();
-      putSummary({ docId: doc.id, summary, generatedAt }).catch(console.error);
+      putSummary({ docId: doc.id, summary, generatedAt, totalSentences, totalWords }).catch(console.error);
       setState({ kind: 'done', sentences: selected, totalSentences, totalWords, generatedAt });
     } catch (err) {
       setState({ kind: 'error', message: err instanceof Error ? err.message : String(err) });
@@ -2960,15 +2960,11 @@ const AISummaryPanel: React.FC<{
     getSummary(doc.id).then(cached => {
       if (!active) return;
       if (cached) {
-        // Re-split the cached string back into sentence array for display
-        const topN = pickTopN(doc.textChunks.length);
-        const { totalSentences, totalWords } =
-          extractiveSummarize(doc.textChunks, topN);
         setState({
           kind: 'done',
-          sentences: [cached.summary],   // stored as joined string
-          totalSentences,
-          totalWords,
+          sentences: cached.summary.split('\n'),
+          totalSentences: cached.totalSentences,
+          totalWords: cached.totalWords,
           generatedAt: cached.generatedAt,
         });
       } else {
@@ -3064,9 +3060,11 @@ const AISummaryPanel: React.FC<{
               <div className="flex items-center gap-2 text-[11px] font-label text-on-surface-variant">
                 <Icon name="check_circle" className="text-[14px] text-secondary" />
                 <span>
-                  {state.sentences.length === 1
-                    ? `Extracted from ${state.totalSentences} sentences · ${state.totalWords.toLocaleString()} words`
-                    : `${state.sentences.length} of ${state.totalSentences} sentences · ${state.totalWords.toLocaleString()} words total`}
+                  {state.totalSentences <= 15
+                    ? `Short document — showing all ${state.totalSentences} sentences`
+                    : state.sentences.length === 1
+                      ? `Extracted from ${state.totalSentences} sentences · ${state.totalWords.toLocaleString()} words`
+                      : `${state.sentences.length} of ${state.totalSentences} sentences · ${state.totalWords.toLocaleString()} words total`}
                 </span>
                 <span className="ml-auto">{formatDate(state.generatedAt)}</span>
               </div>

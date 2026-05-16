@@ -9,6 +9,8 @@ export interface SummaryRecord {
   docId: string;
   summary: string;
   generatedAt: number;
+  totalSentences: number;
+  totalWords: number;
 }
 
 const DB_NAME = 'aa-summaries';

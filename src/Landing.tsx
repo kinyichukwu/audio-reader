@@ -33,8 +33,7 @@ import { Icon } from './App';
 /* ------------------------------------------------------------------ */
 /* Config                                                               */
 /* ------------------------------------------------------------------ */
-// TODO: replace with the real GitHub URL before deploying.
-const REPO_URL = 'https://github.com/your-org/auditory-architect';
+const REPO_URL = 'https://github.com/kinyichukwu/audio-reader';
 
 const CLONE_STEPS: Array<{ label: string; command: string; note?: string }> = [
   {
