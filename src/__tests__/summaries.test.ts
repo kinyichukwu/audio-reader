@@ -30,6 +30,8 @@ describe('summaries IndexedDB operations', () => {
       docId: 'doc-001',
       summary: 'This document covers quantum mechanics fundamentals.',
       generatedAt: 1700000000000,
+      totalSentences: 1,
+      totalWords: 6,
     };
 
     await sums.putSummary(record);
@@ -53,6 +55,8 @@ describe('summaries IndexedDB operations', () => {
       docId: 'doc-to-delete',
       summary: 'A summary that will be removed.',
       generatedAt: 1700000001000,
+      totalSentences: 1,
+      totalWords: 6,
     });
 
     await sums.deleteSummary('doc-to-delete');
@@ -67,11 +71,15 @@ describe('summaries IndexedDB operations', () => {
       docId: 'doc-overwrite',
       summary: 'Original summary text.',
       generatedAt: 1700000002000,
+      totalSentences: 1,
+      totalWords: 3,
     };
     const second: import('../summaries').SummaryRecord = {
       docId: 'doc-overwrite',
       summary: 'Updated replacement summary text.',
       generatedAt: 1700000003000,
+      totalSentences: 1,
+      totalWords: 4,
     };
 
     await sums.putSummary(first);
@@ -86,9 +94,9 @@ describe('summaries IndexedDB operations', () => {
   /* 5. multiple distinct docIds → each returns its own record independently */
   it('multiple docIds are stored and retrieved independently', async () => {
     const records: import('../summaries').SummaryRecord[] = [
-      { docId: 'alpha', summary: 'Summary for alpha document.', generatedAt: 1700000010000 },
-      { docId: 'beta',  summary: 'Summary for beta document.',  generatedAt: 1700000020000 },
-      { docId: 'gamma', summary: 'Summary for gamma document.', generatedAt: 1700000030000 },
+      { docId: 'alpha', summary: 'Summary for alpha document.', generatedAt: 1700000010000, totalSentences: 1, totalWords: 4 },
+      { docId: 'beta',  summary: 'Summary for beta document.',  generatedAt: 1700000020000, totalSentences: 1, totalWords: 4 },
+      { docId: 'gamma', summary: 'Summary for gamma document.', generatedAt: 1700000030000, totalSentences: 1, totalWords: 4 },
     ];
 
     for (const r of records) {

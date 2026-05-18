@@ -412,7 +412,7 @@ export default function App() {
         : undefined,
     });
     ms.playbackState = isPlaying ? 'playing' : 'paused';
-  // eslint-disable-next-line react-hooks/exhaustive-deps
+   
   }, [activeDoc?.name, activeDoc?.thumbnail, settings.voice, isPlaying]);
 
   useEffect(() => { updateMediaSession(); }, [updateMediaSession]);
@@ -1644,8 +1644,15 @@ const DashboardView: React.FC<{
   activeVoice: VoiceOption;
   onUpload: () => void;
   onBrowseLibrary: () => void;
-  onDrop: (e: React.DragEvent) => void;
+  onOpenDoc: (id: string) => void;
   onDeleteDoc: (id: string) => void;
+  onTogglePlay: () => void;
+  isPlaying: boolean;
+  activeDocId: string | null;
+  dropActive: boolean;
+  onDragOver: (e: React.DragEvent) => void;
+  onDragLeave: () => void;
+  onDrop: (e: React.DragEvent) => void;
   install: InstallState | null;
   installDismissed: boolean;
   onDismissInstall: () => void;

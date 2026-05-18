@@ -165,7 +165,7 @@ describe('TTSEngine backend mode', () => {
 
     // fetch should never have been called for /api/health
     const healthCalls = fetchMock.mock.calls.filter(
-      ([url]: [string]) => typeof url === 'string' && url.includes('/api/health'),
+      ([url]) => typeof url === 'string' && url.includes('/api/health'),
     );
     expect(healthCalls).toHaveLength(0);
 
@@ -217,7 +217,7 @@ describe('TTSEngine backend mode', () => {
     await fresh.loadModel();
 
     const healthCalls = fetchMock.mock.calls.filter(
-      ([url]: [string]) => typeof url === 'string' && url.includes('/api/health'),
+      ([url]) => typeof url === 'string' && url.includes('/api/health'),
     );
     expect(healthCalls).toHaveLength(0);
     expect(fresh.isServerBacked()).toBe(false);

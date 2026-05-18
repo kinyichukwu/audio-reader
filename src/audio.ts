@@ -16,10 +16,6 @@
  * MP3 export is now supported via lamejs for 10x smaller files.
  */
 
-// @ts-ignore - lamejs is a legacy UMD module
-// import lamejs from 'lamejs';
-
-
 /**
  * Concatenate a list of Float32 PCM buffers, optionally padding silence
  * between them. `silenceMs` is measured at the given `sampleRate`.
@@ -261,7 +257,7 @@ export async function encodeWavFromChunks(
     parts.push(int16Results[i]);
     if (i < int16Results.length - 1 && silenceInt16) parts.push(silenceInt16);
   }
-  return new Blob(parts, { type: 'audio/wav' });
+  return new Blob(parts as BlobPart[], { type: 'audio/wav' });
 }
 
 /**
@@ -472,7 +468,7 @@ export async function streamDownload(
     if (done) break;
     chunks.push(value);
   }
-  const blob = new Blob(chunks, { type: filename.endsWith('.mp3') ? 'audio/mpeg' : 'audio/wav' });
+  const blob = new Blob(chunks as BlobPart[], { type: filename.endsWith('.mp3') ? 'audio/mpeg' : 'audio/wav' });
   downloadBlob(blob, filename);
 }
 

@@ -181,7 +181,7 @@ describe('jobs state machine', () => {
 
     expect(jobs.listJobs()[0].status).toBe('cancelled');
     const calls = (fetch as ReturnType<typeof vi.fn>).mock.calls;
-    expect(calls.some(([, opts]: [string, RequestInit]) => opts?.method === 'DELETE')).toBe(true);
+    expect(calls.some(([, opts]) => (opts as RequestInit | undefined)?.method === 'DELETE')).toBe(true);
   });
 
   /* 5. deleteJob → removed from listJobs() */
