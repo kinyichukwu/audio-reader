@@ -4,6 +4,7 @@
   "version": "0.0.0",
   "type": "module",
   "scripts": {
+    "start": "node scripts/launch.mjs",
     "dev": "concurrently -n web,api -c blue,green \"vite\" \"npm --prefix server start\"",
     "dev:web": "vite",
     "dev:api": "npm --prefix server start",

@@ -17,75 +17,85 @@ A local, privacy-first PDF-to-audio reader. Upload any PDF and it gets converted
 
 ---
 
-## Requirements
+## Quick start — just run it
 
-| Tool | Version |
-|------|---------|
-| [Node.js](https://nodejs.org) | 18 or higher |
-| npm | comes with Node.js |
+**You don't need to install anything first.** Grab the project, then:
 
-> **First run needs internet** — the Kokoro model (~88MB) downloads automatically from HuggingFace and caches in `server/models/`. After that the app and all fonts work fully offline.
+| Your computer | What to do |
+|---------------|-----------|
+| **macOS** | Double-click **`Start-Mac.command`** in Finder |
+| **Windows** | Double-click **`Start-Windows.bat`** |
+| **Any system, from a terminal** | Run `npm start` (or `./start.sh` on macOS/Linux) |
+
+That's it. The launcher will, automatically:
+
+1. **Get Node.js** — if you don't have a compatible Node, it downloads a self-contained copy into a local `.runtime/` folder (no admin password, nothing installed system-wide).
+2. **Install dependencies** — both the app and the AI backend.
+3. **Start everything** — the TTS backend and the web app together.
+4. **Open your browser** at the app automatically.
+
+> **First run needs internet and takes a few minutes** — it installs packages and downloads the Kokoro model + voices (~107MB), which cache locally. After that, startup is quick and the app works offline (audio generation still needs the local backend running).
+>
+> Leave the terminal/console window open while you use the app. Press **Ctrl+C** in it (or close it) to stop everything.
+
+<details>
+<summary><strong>macOS: "cannot be opened because it is from an unidentified developer"</strong></summary>
+
+The first time, macOS may block the double-click. Either **right-click `Start-Mac.command` → Open → Open**, or run once in Terminal:
+
+```bash
+chmod +x Start-Mac.command start.sh
+```
+</details>
 
 ---
 
-## Setup & Running
+## Requirements
 
-The app has two parts that both need to run: the **AI backend** (TTS server) and the **frontend** (React UI).
+Nothing — the launcher handles Node for you. If you'd rather use your own install, you need:
 
-### 1. Clone the repo
+| Tool | Version |
+|------|---------|
+| [Node.js](https://nodejs.org) | 18, 20, or 22 (20 LTS recommended) |
+| npm | comes with Node.js |
+
+> Newer/odd-numbered Node releases (e.g. 21, 23, 25, 26) are untested and can fail to install some native packages. The launchers sidestep this by fetching Node 20 LTS when your system Node isn't a tested version.
+
+---
+
+## Running it manually
+
+Prefer to drive it yourself? The app has two parts: the **AI backend** (TTS server, port `3101`) and the **frontend** (React UI, port `5174`).
+
+> **Note:** plain `npm install` can fail here for two reasons — this repo is managed with **pnpm** (npm's strict resolver throws `ERESOLVE`), and a transitive `sharp` dependency tries to compile from source on some setups. The flags below avoid both. The `npm start` launcher already does the right thing automatically.
+
+### 1. Install dependencies
 
 ```bash
-git clone <your-repo-url>
-cd audio-reader
+npm install --legacy-peer-deps --ignore-scripts        # app
+npm install --prefix server --ignore-scripts           # AI backend
 ```
 
-### 2. Install frontend dependencies
+`--ignore-scripts` skips the `sharp` source build (this app never uses image features); the packages that matter — `esbuild`, `onnxruntime-node` — ship prebuilt binaries that work without it. If you have pnpm, `pnpm install` works without any flags.
 
-```bash
-npm install
-```
-
-### 3. Install backend dependencies
-
-```bash
-cd server
-npm install
-cd ..
-```
-
-### 4. Start the TTS backend
-
-Open a terminal and run:
+### 2. Start the TTS backend
 
 ```bash
 cd server
 node index.js
 ```
 
-**First boot takes 1–3 minutes** — it downloads and caches the Kokoro model (~88MB) from HuggingFace. You'll see this when it's ready:
+**First boot takes 1–3 minutes** — it downloads and caches the Kokoro model (~88MB) from HuggingFace. You'll see the workers print `Model completely loaded!` once it's ready. Subsequent boots are instant.
 
-```
-========================================
-🚀 TTS Backend Streaming Cluster
-Booting 3 isolated Kokoro AI Worker Processes
-Listening on http://localhost:3001
-========================================
-[Worker 12345] Model completely loaded!
-[Worker 12346] Model completely loaded!
-[Worker 12347] Model completely loaded!
-```
+### 3. Start the frontend
 
-Subsequent boots are instant — the model loads from the local cache.
-
-### 5. Start the frontend
-
-Open a **second terminal** and run:
+In a **second terminal**:
 
 ```bash
 npm run dev
 ```
 
-Then open **http://localhost:5173** in your browser.
+Then open **http://localhost:5174** in your browser.
 
 ---
 
@@ -94,23 +104,23 @@ Then open **http://localhost:5173** in your browser.
 Auditory Architect is a Progressive Web App — you can install it on any device and it behaves like a native app (full screen, home-screen icon, no browser chrome).
 
 ### iPhone / iPad (iOS 16.4+)
-1. Open `http://localhost:5173` in **Safari**
+1. Open `http://localhost:5174` in **Safari**
 2. Tap the **Share** button (box with arrow)
 3. Tap **Add to Home Screen**
 4. Tap **Add** — the app appears on your home screen
 
 ### Android (Chrome)
-1. Open `http://localhost:5173` in **Chrome**
+1. Open `http://localhost:5174` in **Chrome**
 2. Tap the **⋮ menu** (top right)
 3. Tap **Add to Home screen** or **Install app**
 4. Tap **Install**
 
 ### Desktop (Chrome / Edge)
-1. Open `http://localhost:5173`
+1. Open `http://localhost:5174`
 2. Click the **install icon** (⊕) in the address bar
 3. Click **Install**
 
-> **Note:** The device running the app must be able to reach the machine running the server on port 3001. On the same computer this is automatic (`localhost`). To use it from another device on your network, replace `localhost` with your computer's local IP address (e.g. `192.168.x.x:5173`) and start the server with `node index.js` — no other changes needed.
+> **Note:** The device running the app must be able to reach the machine running the server on port 3101. On the same computer this is automatic (`localhost`). To use it from another device on your network, replace `localhost` with your computer's local IP address (e.g. `192.168.x.x:5174`) and start the server with `node index.js` — no other changes needed.
 
 ---
 
@@ -130,7 +140,7 @@ Browser (React + PDF.js)
                             └─ Returns raw audio → browser plays it
 ```
 
-The frontend proxies `/api/generate` requests to `localhost:3001`. The model runs on your machine using ONNX Runtime — no GPU required, though it will use one if available.
+The frontend sends generation requests to the backend at `localhost:3101`. The model runs on your machine using ONNX Runtime — no GPU required, though it will use one if available.
 
 A service worker precaches all app assets (JS, CSS, fonts) so the UI loads instantly and offline. Audio generation still requires the local server to be running.
 
@@ -152,7 +162,7 @@ audio-reader/
 │   └── manifest.json     # PWA manifest
 ├── index.html
 ├── tailwind.config.js
-└── vite.config.ts        # Proxies /api → localhost:3001, configures PWA
+└── vite.config.ts        # Dev server (port 5174) + PWA config
 ```
 
 ---
@@ -176,10 +186,13 @@ Switch voices in the **Settings** view or from the Audio Curator panel while rea
 > The backend is still warming up. Wait for all 3 workers to print `Model completely loaded!` in the server terminal.
 
 **Audio doesn't play / no sound**
-> Check the server terminal is running and shows the ready message. The frontend proxies audio requests to `localhost:3001` — both processes must be running.
+> Check the server terminal is running and shows the ready message. The frontend sends audio requests to `localhost:3101` — both processes must be running.
 
 **First boot is very slow**
-> The 88MB model is downloading from HuggingFace. This only happens once. Check your internet connection if it stalls for more than 5 minutes.
+> The ~107MB model + voices are downloading from HuggingFace. This only happens once. Check your internet connection if it stalls for more than 5 minutes.
+
+**Workers crash-loop with `Protobuf parsing failed` / `Load model … failed`**
+> The model weights ship via **Git LFS** and weren't materialised on clone (the `.onnx`/`.bin` files are tiny pointer files). The `npm start` launcher auto-detects this and downloads the real files from HuggingFace — just run it. To fix it by hand instead, install [git-lfs](https://git-lfs.com) and run `git lfs pull`.
 
 **Can't install as PWA on iPhone**
 > Must use Safari — Chrome and Firefox on iOS don't support PWA installation.
@@ -188,7 +201,7 @@ Switch voices in the **Settings** view or from the Audio Curator panel while rea
 > The phone needs to reach your computer's local server. Make sure both are on the same Wi-Fi network and start the frontend with `npm run dev -- --host` to expose it on your local IP.
 
 **Port already in use**
-> If `3001` is taken, edit `server/index.js` (change `const PORT = 3001`) and `vite.config.ts` (update the proxy target) to match.
+> The backend honours a `PORT` env var (default `3101`) — e.g. `PORT=3201 node index.js`, and point the frontend at it with `VITE_KOKORO_SERVER=http://localhost:3201`. The frontend's own port (default `5174`) can be changed with `npm run dev -- --port 5180`.
 
 ---
 

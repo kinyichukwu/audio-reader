@@ -1,5 +1,8 @@
 # Dependencies
 node_modules
+
+# Portable Node runtime downloaded by the Start-Mac.command / Start-Windows.bat launchers
+.runtime
 /npm-debug.log*
 /yarn-error.log*
 /yarn-debug.log*
