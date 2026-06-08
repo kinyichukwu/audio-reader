@@ -45,7 +45,6 @@ import {
   deleteSummary,
 } from './summaries';
 import { extractiveSummarize, pickTopN } from './summarize';
-import Landing from './Landing';
 
 /* ------------------------------------------------------------------ */
 /* Types & constants                                                   */
@@ -229,14 +228,6 @@ export default function App() {
     () => localStorage.getItem('aa-install-dismissed') === '1'
   );
   useEffect(() => watchInstallState(setInstall), []);
-
-  // Landing / onboarding gate. The deployed build is heavy (~92 MB of
-  // weights on first use) so new visitors see Landing.tsx first and can
-  // either clone the repo or opt in to the web demo. The dismissal is
-  // sticky so returning visitors land straight in the app.
-  const [landingDismissed, setLandingDismissed] = useState(
-    () => localStorage.getItem('aa-landing-dismissed') === '1'
-  );
 
   // AI Summary panel state
   const [showSummaryPanel, setShowSummaryPanel] = useState(false);
@@ -902,19 +893,6 @@ export default function App() {
     : 0;
 
   /* -------- render -------- */
-  // Gate: unless the visitor has explicitly dismissed the landing, show it
-  // and nothing else. See src/Landing.tsx for rationale.
-  if (!landingDismissed) {
-    return (
-      <Landing
-        onLaunch={() => {
-          setLandingDismissed(true);
-          try { localStorage.setItem('aa-landing-dismissed', '1'); } catch {}
-        }}
-      />
-    );
-  }
-
   return (
     <div className="h-full flex bg-surface text-on-surface font-body">
       <input

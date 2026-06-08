@@ -63,42 +63,6 @@ Nothing — the launcher handles Node for you. If you'd rather use your own inst
 
 ---
 
-## Running it manually
-
-Prefer to drive it yourself? The app has two parts: the **AI backend** (TTS server, port `3101`) and the **frontend** (React UI, port `5174`).
-
-> **Note:** plain `npm install` can fail here for two reasons — this repo is managed with **pnpm** (npm's strict resolver throws `ERESOLVE`), and a transitive `sharp` dependency tries to compile from source on some setups. The flags below avoid both. The `npm start` launcher already does the right thing automatically.
-
-### 1. Install dependencies
-
-```bash
-npm install --legacy-peer-deps --ignore-scripts        # app
-npm install --prefix server --ignore-scripts           # AI backend
-```
-
-`--ignore-scripts` skips the `sharp` source build (this app never uses image features); the packages that matter — `esbuild`, `onnxruntime-node` — ship prebuilt binaries that work without it. If you have pnpm, `pnpm install` works without any flags.
-
-### 2. Start the TTS backend
-
-```bash
-cd server
-node index.js
-```
-
-**First boot takes 1–3 minutes** — it downloads and caches the Kokoro model (~88MB) from HuggingFace. You'll see the workers print `Model completely loaded!` once it's ready. Subsequent boots are instant.
-
-### 3. Start the frontend
-
-In a **second terminal**:
-
-```bash
-npm run dev
-```
-
-Then open **http://localhost:5174** in your browser.
-
----
-
 ## Installing as an App (PWA)
 
 Auditory Architect is a Progressive Web App — you can install it on any device and it behaves like a native app (full screen, home-screen icon, no browser chrome).
