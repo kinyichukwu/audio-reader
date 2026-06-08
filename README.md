@@ -19,13 +19,22 @@ A local, privacy-first PDF-to-audio reader. Upload any PDF and it gets converted
 
 ## Quick start — just run it
 
-**You don't need to install anything first.** Grab the project, then:
+**You don't need to install anything first.** Get the project with **`git clone`** (not "Download ZIP" — see why below):
+
+```bash
+git clone https://github.com/kinyichukwu/audio-reader.git
+cd audio-reader
+```
+
+Then:
 
 | Your computer | What to do |
 |---------------|-----------|
 | **macOS** | Double-click **`Start-Mac.command`** in Finder |
 | **Windows** | Double-click **`Start-Windows.bat`** |
 | **Any system, from a terminal** | Run `npm start` (or `./start.sh` on macOS/Linux) |
+
+> **Use `git clone`, not GitHub's "Download ZIP."** A ZIP makes macOS quarantine the files (so `Start-Mac.command` gets blocked with *"Apple could not verify…"*) and strips the executable bit. A real clone has neither problem and just runs. If you're stuck with a ZIP, see the macOS note below.
 
 That's it. The launcher will, automatically:
 
@@ -39,13 +48,21 @@ That's it. The launcher will, automatically:
 > Leave the terminal/console window open while you use the app. Press **Ctrl+C** in it (or close it) to stop everything.
 
 <details>
-<summary><strong>macOS: "cannot be opened because it is from an unidentified developer"</strong></summary>
+<summary><strong>macOS blocks it: "Apple could not verify… is free of malware"</strong></summary>
 
-The first time, macOS may block the double-click. Either **right-click `Start-Mac.command` → Open → Open**, or run once in Terminal:
+This only happens if you **downloaded the ZIP** instead of using `git clone`. macOS quarantines ZIP contents and blocks the unsigned script. Two ways to clear it:
+
+**Terminal (one time, also restores the executable bit ZIP strips):**
 
 ```bash
+cd path/to/the-folder        # the folder containing Start-Mac.command
+xattr -dr com.apple.quarantine .
 chmod +x Start-Mac.command start.sh
 ```
+
+**Or with no Terminal:** open **System Settings → Privacy & Security**, scroll down to *"Start-Mac.command was blocked"*, click **Open Anyway**, then double-click the file again and choose **Open**. (On macOS Sequoia the old right-click → Open shortcut no longer works — it has to be System Settings.)
+
+The clean way to avoid all of this: `git clone` the repo instead of downloading the ZIP.
 </details>
 
 ---
