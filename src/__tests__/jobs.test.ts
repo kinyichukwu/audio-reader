@@ -224,17 +224,67 @@ describe('jobs state machine', () => {
     const job = await createJobHelper();
     const es = MockEventSource.instances[MockEventSource.instances.length - 1];
 
-    // sweepMissing inside onDone does GET /api/jobs/:id — return empty ready array
-    (fetch as ReturnType<typeof vi.fn>).mockResolvedValueOnce(
+    // sweepMissing inside onDone does GET /api/jobs/:id, then one PCM GET
+    // per ready index. All three land, so the job is complete.
+    (fetch as ReturnType<typeof vi.fn>)
+      .mockResolvedValueOnce(ok({ ready: [true, true, true] }))
+      .mockResolvedValueOnce(pcmResponse())
+      .mockResolvedValueOnce(pcmResponse())
+      .mockResolvedValueOnce(pcmResponse());
+
+    es.emit('done', { completed: 3, failed: 0, total: 3 });
+
+    // Give async handlers time to finish
+    await new Promise((r) => setTimeout(r, 100));
+
+    expect(jobs.listJobs()[0].status).toBe('done');
+    expect(await jobs.storedPcmCount(job.id)).toBe(3);
+  });
+
+  /* 7b. Regression: done event but PCM never materialises → interrupted */
+  it('done event with completed sentences but no stored PCM ends interrupted, not done', async () => {
+    const job = await createJobHelper();
+    const es = MockEventSource.instances[MockEventSource.instances.length - 1];
+
+    // Every sweep GET reports nothing ready — the PCM is unrecoverable.
+    (fetch as ReturnType<typeof vi.fn>).mockImplementation(async () =>
       ok({ ready: [false, false, false] }),
     );
 
     es.emit('done', { completed: 3, failed: 0, total: 3 });
 
-    // Give async handlers time to finish
-    await new Promise((r) => setTimeout(r, 50));
+    // Wait out the bounded sweep retries (4 rounds x 150 ms).
+    await new Promise((r) => setTimeout(r, 900));
 
+    expect(jobs.listJobs()[0].status).toBe('interrupted');
+    expect(await jobs.storedPcmCount(job.id)).toBe(0);
+  });
+
+  /* 7c. Sweep retry recovers a PCM chunk that transiently 503s */
+  it('sweep retry recovers a transiently-503ing PCM chunk and reaches done', async () => {
+    const job = await createJobHelper();
+    const es = MockEventSource.instances[MockEventSource.instances.length - 1];
+
+    let pcm2Requests = 0;
+    (fetch as ReturnType<typeof vi.fn>).mockImplementation(async (url: unknown) => {
+      const u = String(url);
+      if (u.includes('/pcm/2')) {
+        pcm2Requests++;
+        // First attempt: still pending on server. Second attempt: ready.
+        if (pcm2Requests === 1) return new Response(null, { status: 503 });
+        return pcmResponse();
+      }
+      if (u.includes('/pcm/')) return pcmResponse();
+      return ok({ ready: [true, true, true] });
+    });
+
+    es.emit('done', { completed: 3, failed: 0, total: 3 });
+
+    await new Promise((r) => setTimeout(r, 900));
+
+    expect(pcm2Requests).toBeGreaterThanOrEqual(2);
     expect(jobs.listJobs()[0].status).toBe('done');
+    expect(await jobs.storedPcmCount(job.id)).toBe(3);
   });
 
   /* 8. resumeAll rehydrates from IDB */

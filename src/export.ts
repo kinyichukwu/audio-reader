@@ -45,6 +45,14 @@ export interface ExportResult {
   sizeBytes: number;
   /** True if the run was cancelled; `blob` contains partial audio up to the cut. */
   cancelled: boolean;
+  /**
+   * True if the run stopped early for ANY reason — user cancellation
+   * (`cancelled` also true) or a mid-stream synthesis error (`error` set).
+   * `blob` contains the audio collected up to the stop point.
+   */
+  partial: boolean;
+  /** Message of the mid-stream error that ended the run early, if any. */
+  error?: string;
 }
 
 export interface ExportOptions {
@@ -98,29 +106,40 @@ export async function exportDocumentAudio(opts: ExportOptions): Promise<ExportRe
   let done = 0;
   let cancelled = false;
 
-  for await (const { pcm, sentence } of engine.stream(
-    text,
-    resolvedVoice,
-    isCancelled,
-  )) {
-    pcmChunks.push(pcm);
-    audioSamples += pcm.length;
-    done += 1;
+  let streamError: string | undefined;
 
-    onProgress?.({
-      done,
-      total,
-      fraction: Math.min(1, done / total),
-      currentText: sentence,
-      audioSeconds: audioSamples / KOKORO_SAMPLE_RATE,
-    });
+  try {
+    for await (const { pcm, sentence } of engine.stream(
+      text,
+      resolvedVoice,
+      isCancelled,
+    )) {
+      pcmChunks.push(pcm);
+      audioSamples += pcm.length;
+      done += 1;
 
-    if (isCancelled?.()) { cancelled = true; break; }
+      onProgress?.({
+        done,
+        total,
+        fraction: Math.min(1, done / total),
+        currentText: sentence,
+        audioSeconds: audioSamples / KOKORO_SAMPLE_RATE,
+      });
+
+      if (isCancelled?.()) { cancelled = true; break; }
+    }
+  } catch (err) {
+    // Mid-stream failure (network/backend death partway through). If we
+    // already have synthesized audio, salvage it as a partial result
+    // instead of throwing away everything that succeeded. With nothing
+    // collected there is nothing to salvage — propagate the error.
+    if (pcmChunks.length === 0) throw err;
+    streamError = err instanceof Error ? err.message : String(err);
   }
 
   // Final flush to 100% if we completed naturally (sentence count vs.
   // chunk count may differ — Kokoro may re-split mid-paragraph).
-  if (!cancelled) {
+  if (!cancelled && !streamError) {
     onProgress?.({
       done: total,
       total,
@@ -143,6 +162,8 @@ export async function exportDocumentAudio(opts: ExportOptions): Promise<ExportRe
     durationSeconds,
     sizeBytes: blob.size,
     cancelled,
+    partial: cancelled || streamError !== undefined,
+    error: streamError,
   };
 }
 

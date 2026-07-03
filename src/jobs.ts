@@ -425,11 +425,25 @@ function openEventStream(job: JobRecord): void {
       const current = cache.get(job.id);
       if (!current) return;
       // Final sweep: fetch anything still missing (race between progress
-      // and done events on fast machines).
-      await sweepMissing(current);
+      // and done events on fast machines), retrying transient 503s.
+      await sweepMissing(current, data.completed);
       const after = cache.get(job.id)!;
-      const status: JobStatus = data.status
-        ?? (after.failedCount > 0 && after.completedCount === 0 ? 'error' : 'done');
+      let status: JobStatus = data.status
+        ?? (data.failed > 0 && data.completed === 0 ? 'error' : 'done');
+      // Never present incomplete audio as done: every successfully
+      // synthesized sentence must have its PCM stored locally. If the
+      // sweep couldn't recover them the audio is gone server-side and
+      // only regeneration (Resume) can fix it.
+      if (status === 'done') {
+        const stored = await storedPcmCount(job.id);
+        if (stored < data.completed) {
+          status = 'interrupted';
+          console.warn(
+            `[jobs] job ${job.id}: ${data.completed - stored} of ${data.completed} ` +
+            'completed sentences have no stored audio — marking interrupted instead of done',
+          );
+        }
+      }
       await saveAndNotify({
         ...after,
         status,
@@ -483,20 +497,43 @@ async function markInterrupted(id: string): Promise<void> {
   await saveAndNotify({ ...job, status: 'interrupted' });
 }
 
-/** Fetch everything ready on the server that we don't have yet. */
-async function sweepMissing(job: JobRecord): Promise<void> {
-  try {
-    const res = await fetch(`${SERVER_BASE}/api/jobs/${job.serverJobId}`);
-    if (!res.ok) return;
-    const data = await res.json() as { ready: boolean[] };
-    const tasks: Promise<boolean>[] = [];
-    for (let i = 0; i < data.ready.length; i++) {
-      if (data.ready[i]) tasks.push(fetchAndStorePcm(job, i));
+/** Max rounds the done-sweep re-checks completeness before giving up. */
+const SWEEP_MAX_ROUNDS = 4;
+/** Delay between sweep retry rounds (ms). Kept short and test-friendly. */
+const SWEEP_RETRY_DELAY_MS = 150;
+
+function delay(ms: number): Promise<void> {
+  return new Promise((r) => setTimeout(r, ms));
+}
+
+/**
+ * Fetch everything ready on the server that we don't have yet.
+ *
+ * A server-"ready" index can transiently 503 (and live-progress fetches
+ * silently drop on 503), so a single pass isn't enough: after each
+ * parallel fetch pass we re-check completeness against
+ * `expectedCompleted` (the server's count of successful sentences) and
+ * retry still-missing indices, up to SWEEP_MAX_ROUNDS rounds with a
+ * SWEEP_RETRY_DELAY_MS pause between them. Gives up after that — the
+ * caller decides what an incomplete job becomes.
+ */
+async function sweepMissing(job: JobRecord, expectedCompleted: number): Promise<void> {
+  for (let round = 0; round < SWEEP_MAX_ROUNDS; round++) {
+    if (round > 0) await delay(SWEEP_RETRY_DELAY_MS);
+    try {
+      const res = await fetch(`${SERVER_BASE}/api/jobs/${job.serverJobId}`);
+      if (!res.ok) continue;
+      const data = await res.json() as { ready: boolean[] };
+      const tasks: Promise<boolean>[] = [];
+      for (let i = 0; i < data.ready.length; i++) {
+        if (data.ready[i]) tasks.push(fetchAndStorePcm(job, i));
+      }
+      await Promise.all(tasks);
+      onPcmArrived(job.id);
+      if (await storedPcmCount(job.id) >= expectedCompleted) return;
+    } catch (err) {
+      console.warn('[jobs] sweepMissing failed', err);
     }
-    await Promise.all(tasks);
-    onPcmArrived(job.id);
-  } catch (err) {
-    console.warn('[jobs] sweepMissing failed', err);
   }
 }
 

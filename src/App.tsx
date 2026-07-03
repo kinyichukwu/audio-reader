@@ -242,12 +242,19 @@ export default function App() {
   const playbackRateRef = useRef(settings.speed);
   const voiceRef = useRef(settings.voice);
   const activeGenerationId = useRef(0);
+  // Armed by updateSettings when the voice changes mid-playback; a
+  // settings.voice effect then resumes with the NEW voice.
+  const resumeAfterVoiceChangeRef = useRef(false);
 
   // Cache raw WAV blobs per (docId, sentenceIdx, voice). We store Blob
   // (not blob URL) to avoid leaking object URLs and to let decodeAudioData
   // work on a fresh ArrayBuffer each time.
   const audioCacheRef = useRef<Map<string, Blob | null>>(new Map());
   const PRELOAD_AHEAD_COUNT = 3;
+  // Cap resident WAV blobs so a long document (thousands of sentences) can't
+  // grow the cache without bound. ~0.2 MB each; 32 ≈ 6 MB and far exceeds the
+  // preload window, so the audio around the playhead is never evicted.
+  const AUDIO_CACHE_MAX = 32;
 
   // Bounded AudioBuffer cache so we don't redecode the same sentence.
   // ~0.5 MB per sentence — cap at 12 sentences (~6 MB), LRU-evicted.
@@ -265,7 +272,16 @@ export default function App() {
   const [primaryJobId, setPrimaryJobId] = useState<string | null>(null);
   const [storedMb, setStoredMb] = useState<number>(0);
   const downloadedRef = useRef<Set<string>>(
-    new Set(JSON.parse(localStorage.getItem('aa-downloaded-jobs') ?? '[]'))
+    (() => {
+      try {
+        const parsed: unknown = JSON.parse(localStorage.getItem('aa-downloaded-jobs') ?? '[]');
+        return new Set<string>(
+          Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === 'string') : [],
+        );
+      } catch {
+        return new Set<string>();
+      }
+    })()
   );
   // Legacy (in-browser fallback path) export state — only used if we ever
   // bring back the Vercel/browser-only build. Unused on the local server.
@@ -426,6 +442,15 @@ export default function App() {
     }
   }, [settings]);
 
+  // Bound memory across documents: the sentence audio caches are keyed by
+  // (voice, docId, idx), so switching documents would otherwise leave the
+  // previous doc's WAV blobs resident indefinitely. Clear on switch — the
+  // newly-active doc re-fetches its audio on demand.
+  useEffect(() => {
+    audioCacheRef.current.clear();
+    decodedCacheRef.current.clear();
+  }, [activeDocId]);
+
   useEffect(() => {
     localStorage.setItem('aa-listened-min', String(totalListenedMin));
   }, [totalListenedMin]);
@@ -439,7 +464,10 @@ export default function App() {
 
   /* -------- playback primitives -------- */
   const haltPlayback = useCallback(() => {
-    activeGenerationId.current = Date.now();
+    // Monotonic counter (not Date.now(), which collides within a millisecond)
+    // so every generation is unique and stale async playback chains reliably
+    // detect they've been superseded.
+    activeGenerationId.current += 1;
     isPlayingRef.current = false;
     setIsPlaying(false);
     setLoading(false);
@@ -488,6 +516,19 @@ export default function App() {
     }
   };
 
+  /** Store a WAV blob, evicting the oldest entries past AUDIO_CACHE_MAX. */
+  const cacheAudioBlob = (key: string, blob: Blob) => {
+    audioCacheRef.current.set(key, blob);
+    // Oldest entries (front of the insertion-ordered Map) are sentences
+    // already played under forward playback, so evicting them is safe; a
+    // backward seek just re-fetches.
+    while (audioCacheRef.current.size > AUDIO_CACHE_MAX) {
+      const oldest = audioCacheRef.current.keys().next().value;
+      if (oldest === undefined || oldest === key) break;
+      audioCacheRef.current.delete(oldest);
+    }
+  };
+
   const preloadSentences = (docId: string, startIndex: number, chunks: string[]) => {
     for (let i = startIndex; i <= startIndex + PRELOAD_AHEAD_COUNT && i < chunks.length; i++) {
       const k = cacheKey(docId, i);
@@ -496,7 +537,7 @@ export default function App() {
         const prefetchGenId = activeGenerationId.current;
         fetchAudioBlob(chunks[i]).then((blob) => {
           if (activeGenerationId.current !== prefetchGenId) return;
-          if (blob) audioCacheRef.current.set(k, blob);
+          if (blob) cacheAudioBlob(k, blob);
           else audioCacheRef.current.delete(k);
         });
       }
@@ -519,7 +560,7 @@ export default function App() {
     if (!blob) {
       blob = await fetchAudioBlob(chunks[index]);
       if (genId !== activeGenerationId.current) return;
-      if (blob) audioCacheRef.current.set(key, blob);
+      if (blob) cacheAudioBlob(key, blob);
     }
     if (genId !== activeGenerationId.current) return;
     if (!blob) { haltPlayback(); return; }
@@ -556,8 +597,7 @@ export default function App() {
     // here before haltPlayback / ensureVoiceReady can yield the thread.
     getPlayer().unlock();
     haltPlayback();
-    const genId = Date.now();
-    activeGenerationId.current = genId;
+    const genId = (activeGenerationId.current += 1);
     isPlayingRef.current = true;
     setIsPlaying(true);
     // Kick off voice load (no-op if ready). playSentence waits on loading
@@ -680,8 +720,7 @@ export default function App() {
         // ensureVoiceReady() will pay the ~85 MB cost AFTER the PDF has
         // been torn down, not while both sit in memory.
         setTimeout(() => {
-          const genId = Date.now();
-          activeGenerationId.current = genId;
+          const genId = (activeGenerationId.current += 1);
           isPlayingRef.current = true;
           setIsPlaying(true);
           ensureVoiceReady().then(() => {
@@ -763,14 +802,24 @@ export default function App() {
       setModelError(null);
     }
     if (voiceChanged && wasPlaying) {
-      // Wait for the new voice to load, then resume.
-      const genId = activeGenerationId.current;
-      loadVoice(patch.voice!).then(() => {
-        if (activeGenerationId.current !== genId) return;
-        playFromIndex(currentIndex);
-      });
+      // Defer the resume to the settings.voice effect below. Doing it inline
+      // here captures the OLD settings.voice in playFromIndex's closure, so
+      // ensureVoiceReady would reload the previous voice and cache its audio
+      // under the new voice's key. The effect runs after settings updates, so
+      // playback resumes with the voice the user actually selected.
+      resumeAfterVoiceChangeRef.current = true;
     }
   };
+
+  // Resume a mid-playback voice change once settings.voice has updated, so the
+  // playback path (ensureVoiceReady / cacheKey) reads the new voice. Only
+  // fires when updateSettings armed it during active playback.
+  useEffect(() => {
+    if (!resumeAfterVoiceChangeRef.current) return;
+    resumeAfterVoiceChangeRef.current = false;
+    playFromIndex(currentIndex);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [settings.voice]);
 
   const handleDeleteModel = async () => {
     haltPlayback();
@@ -857,6 +906,14 @@ export default function App() {
         isCancelled: () => exportCancelRef.current,
       });
       downloadBlob(result.blob, result.filename);
+      // Warn only when the run was cut short by a failure — a deliberate
+      // cancel is also `partial`, but the user already knows they stopped it.
+      if (result.partial && !result.cancelled) {
+        alert(
+          `Audio generation stopped early${result.error ? ` (${result.error})` : ''}. ` +
+          'The downloaded file contains only part of the document.',
+        );
+      }
     } catch (err) {
       console.error('[export] failed', err);
       alert(

@@ -18,13 +18,22 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: '20'
-          cache: 'npm'
 
       - name: Install dependencies
-        run: npm ci
+        # No committed lockfile (all lockfiles are gitignored), so `npm ci`
+        # can't run and setup-node's npm cache has nothing to key on. Mirror
+        # the launcher's install path instead. --legacy-peer-deps is required
+        # because the tree resolves peers strictly otherwise (see start.sh).
+        run: npm install --legacy-peer-deps
+
+      - name: Lint
+        run: npm run lint
 
       - name: Type-check
         run: npx tsc --noEmit
 
       - name: Test
         run: npm test
+
+      - name: Build
+        run: npm run build

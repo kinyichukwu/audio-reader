@@ -13,6 +13,8 @@ node_modules
 # Build output
 dist
 dist-ssr
+# vite-plugin-pwa dev-mode service worker output — regenerated on every dev run
+dev-dist
 *.local
 
 # Environment variables
