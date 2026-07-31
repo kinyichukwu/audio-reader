@@ -18,8 +18,6 @@
  * Only Node built-ins are used, so it runs under a bare `node` with no install.
  */
 
-import { createRequire } from 'module';
-const require = createRequire(import.meta.url);
 import { spawn } from 'node:child_process'
 import { createWriteStream, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync } from 'node:fs'
 import { dirname, join, relative } from 'node:path'
