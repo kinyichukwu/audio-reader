@@ -8,7 +8,7 @@ node_modules
 /yarn-debug.log*
 /package-lock.json
 /yarn.lock
-/pnpm-lock.yaml
+pnpm-lock.yaml
 
 # Build output
 dist
@@ -44,5 +44,8 @@ npm_cache
 
 # Kokoro-82M weights live under public/models/ and are tracked via Git LFS
 # (see .gitattributes). They ship with the repo so the app runs fully offline
-# after `git clone && git lfs pull`. Legacy server/models/ cache stays ignored.
+# after `git clone && git lfs pull`. Legacy server/models/ cache, Python MLX
+# venv, and persisted server library/audio data stay ignored.
 server/models/
+server/.venv/
+server/data/

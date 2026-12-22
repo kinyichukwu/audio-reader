@@ -55,6 +55,7 @@ import {
   downloadBlob,
   filenameFromPdfName,
 } from './audio';
+import { apiUrl, isJsonResponse } from './api';
 
 /* ------------------------------------------------------------------ */
 /* Types                                                               */
@@ -69,6 +70,8 @@ export type JobStatus =
   | 'interrupted'   // server lost the job (restart) while client was away
   ;
 
+export type JobEngine = 'auto' | 'fast' | 'kokoro';
+
 export interface JobRecord {
   /** Stable client-side id; also used as the IDB key. */
   id: string;
@@ -78,6 +81,12 @@ export interface JobRecord {
   title: string;
   /** Voice id the job was started with. */
   voice: string;
+  /** Synthesis engine used on the server ('fast' macOS native or 'kokoro'). */
+  engine?: 'fast' | 'kokoro';
+  /** When true, the server assembles & streams the final audio directly from disk. */
+  serverDownload?: boolean;
+  /** Cumulative audio duration in seconds (reported by server progress events). */
+  audioSeconds?: number;
   /** Full per-sentence text in document order. */
   sentences: string[];
   /** Full raw text (joined, cleaned). Kept so we can re-start on interrupt. */
@@ -100,14 +109,12 @@ export interface CreateJobOpts {
   voice: string;
   title: string;
   pdfName: string;
+  engine?: JobEngine;
 }
 
 /* ------------------------------------------------------------------ */
 /* Config                                                              */
 /* ------------------------------------------------------------------ */
-
-const SERVER_BASE: string =
-  (import.meta as any).env?.VITE_KOKORO_SERVER || 'http://localhost:3101';
 
 const DB_NAME = 'aa-jobs';
 const DB_VERSION = 1;
@@ -267,8 +274,10 @@ const cache = new Map<string, JobRecord>();
 /** Per-job runtime state — never persisted. */
 interface JobRuntime {
   eventSource: EventSource | null;
-  /** Sentence indices we've dispatched a PCM GET for (in-flight or saved). */
+  /** Sentence indices we've dispatched a PCM GET for (in-flight). */
   inflight: Set<number>;
+  /** Sentence indices already persisted to IDB in this session (avoids redundant hasPcm reads). */
+  stored: Set<number>;
   /** True if the user paused: suppress dispatch + close SSE. */
   paused: boolean;
 }
@@ -277,7 +286,7 @@ const runtime = new Map<string, JobRuntime>();
 function ensureRuntime(id: string): JobRuntime {
   let r = runtime.get(id);
   if (!r) {
-    r = { eventSource: null, inflight: new Set(), paused: false };
+    r = { eventSource: null, inflight: new Set(), stored: new Set(), paused: false };
     runtime.set(id, r);
   }
   return r;
@@ -302,10 +311,30 @@ export function getJobSnapshot(id: string): JobRecord | undefined {
   return cache.get(id);
 }
 
+const lastPersistAt = new Map<string, number>();
+const PERSIST_THROTTLE_MS = 2000;
+
 async function saveAndNotify(job: JobRecord): Promise<void> {
   cache.set(job.id, job);
+  lastPersistAt.set(job.id, Date.now());
   await putJob(job);
   notify();
+}
+
+/**
+ * Update in-memory state + notify React immediately, but throttle IndexedDB
+ * writes to at most once every 2s. Prevents writing the entire 1 MB+ JobRecord
+ * (which includes full book text + sentences) on every single progress event.
+ */
+function saveThrottledAndNotify(job: JobRecord): void {
+  cache.set(job.id, job);
+  notify();
+  const now = Date.now();
+  const prev = lastPersistAt.get(job.id) ?? 0;
+  if (now - prev >= PERSIST_THROTTLE_MS) {
+    lastPersistAt.set(job.id, now);
+    putJob(job).catch(() => {});
+  }
 }
 
 /* ------------------------------------------------------------------ */
@@ -315,12 +344,15 @@ async function saveAndNotify(job: JobRecord): Promise<void> {
 /** Fetch a single sentence's PCM and write it to IDB. Idempotent. */
 async function fetchAndStorePcm(job: JobRecord, idx: number): Promise<boolean> {
   const rt = ensureRuntime(job.id);
-  if (rt.inflight.has(idx)) return false;
-  if (await hasPcm(job.id, idx)) return false;
+  if (rt.stored.has(idx) || rt.inflight.has(idx)) return false;
+  if (await hasPcm(job.id, idx)) {
+    rt.stored.add(idx);
+    return false;
+  }
   rt.inflight.add(idx);
   try {
     const res = await fetch(
-      `${SERVER_BASE}/api/jobs/${job.serverJobId}/pcm/${idx}`,
+      apiUrl(`/api/jobs/${job.serverJobId}/pcm/${idx}`),
     );
     if (res.status === 503) {
       // Still pending on server — just drop; SSE will re-notify when it's ready.
@@ -341,6 +373,7 @@ async function fetchAndStorePcm(job: JobRecord, idx: number): Promise<boolean> {
     }
     const buf = await res.arrayBuffer();
     await putPcm(job.id, idx, buf);
+    rt.stored.add(idx);
     return true;
   } catch (err) {
     console.warn(`[jobs] pcm fetch ${job.id}/${idx} failed`, err);
@@ -356,7 +389,7 @@ function openEventStream(job: JobRecord): void {
   if (rt.eventSource) return; // already connected
   if (rt.paused) return;
 
-  const url = `${SERVER_BASE}/api/jobs/${job.serverJobId}/events`;
+  const url = apiUrl(`/api/jobs/${job.serverJobId}/events`);
   const es = new EventSource(url);
   rt.eventSource = es;
 
@@ -376,6 +409,9 @@ function openEventStream(job: JobRecord): void {
         const updated = { ...current, completedCount: data.completed, failedCount: data.failed };
         await saveAndNotify(updated);
       }
+      // Server-assembled jobs stream the final file directly from disk via
+      // /api/jobs/:id/download — skip per-chunk PCM fetches to IndexedDB.
+      if (cache.get(job.id)?.serverDownload) return;
       // Dispatch back-fill fetches in parallel, bounded implicitly by the
       // browser's per-origin connection cap (~6 for HTTP/1.1, higher for H2).
       for (let i = 0; i < data.ready.length; i++) {
@@ -395,6 +431,7 @@ function openEventStream(job: JobRecord): void {
         completed: number;
         failed: number;
         total: number;
+        totalAudioSec?: number;
         error?: string;
       };
       const current = cache.get(job.id);
@@ -403,12 +440,18 @@ function openEventStream(job: JobRecord): void {
         ...current,
         completedCount: data.completed,
         failedCount: data.failed,
+        audioSeconds: data.totalAudioSec ?? current.audioSeconds,
       };
-      await saveAndNotify(updated);
-      if (!data.error) {
-        const stored = await fetchAndStorePcm(updated, data.idx);
-        if (stored) onPcmArrived(job.id);
+      if (updated.serverDownload) {
+        // Fast path: no per-chunk HTTP GET or IDB PCM write; just update UI!
+        saveThrottledAndNotify(updated);
+        return;
       }
+      // Start PCM download immediately instead of blocking behind the IDB job metadata write.
+      const pcmPromise = !data.error ? fetchAndStorePcm(updated, data.idx) : Promise.resolve(false);
+      saveThrottledAndNotify(updated);
+      const stored = await pcmPromise;
+      if (stored) onPcmArrived(job.id);
     } catch (err) {
       console.warn('[jobs] progress parse failed', err);
     }
@@ -420,35 +463,42 @@ function openEventStream(job: JobRecord): void {
         completed: number;
         failed: number;
         total: number;
+        totalAudioSec?: number;
         status?: JobStatus;
       };
       const current = cache.get(job.id);
       if (!current) return;
-      // Final sweep: fetch anything still missing (race between progress
-      // and done events on fast machines), retrying transient 503s.
-      await sweepMissing(current, data.completed);
-      const after = cache.get(job.id)!;
+
       let status: JobStatus = data.status
         ?? (data.failed > 0 && data.completed === 0 ? 'error' : 'done');
-      // Never present incomplete audio as done: every successfully
-      // synthesized sentence must have its PCM stored locally. If the
-      // sweep couldn't recover them the audio is gone server-side and
-      // only regeneration (Resume) can fix it.
-      if (status === 'done') {
-        const stored = await storedPcmCount(job.id);
-        if (stored < data.completed) {
-          status = 'interrupted';
-          console.warn(
-            `[jobs] job ${job.id}: ${data.completed - stored} of ${data.completed} ` +
-            'completed sentences have no stored audio — marking interrupted instead of done',
-          );
+
+      if (!current.serverDownload) {
+        // Final sweep: fetch anything still missing (race between progress
+        // and done events on fast machines), retrying transient 503s.
+        await sweepMissing(current, data.completed);
+        // Never present incomplete audio as done: every successfully
+        // synthesized sentence must have its PCM stored locally. If the
+        // sweep couldn't recover them the audio is gone server-side and
+        // only regeneration (Resume) can fix it.
+        if (status === 'done') {
+          const stored = await storedPcmCount(job.id);
+          if (stored < data.completed) {
+            status = 'interrupted';
+            console.warn(
+              `[jobs] job ${job.id}: ${data.completed - stored} of ${data.completed} ` +
+              'completed sentences have no stored audio — marking interrupted instead of done',
+            );
+          }
         }
       }
+
+      const after = cache.get(job.id)!;
       await saveAndNotify({
         ...after,
         status,
         completedCount: data.completed,
         failedCount: data.failed,
+        audioSeconds: data.totalAudioSec ?? after.audioSeconds,
         finishedAt: Date.now(),
       });
     } finally {
@@ -482,7 +532,7 @@ async function probeServer(id: string): Promise<void> {
   const job = cache.get(id);
   if (!job) return;
   try {
-    const res = await fetch(`${SERVER_BASE}/api/jobs/${job.serverJobId}`);
+    const res = await fetch(apiUrl(`/api/jobs/${job.serverJobId}`));
     if (res.status === 404) await markInterrupted(id);
   } catch {
     // network blip — EventSource will reconnect on its own
@@ -521,7 +571,7 @@ async function sweepMissing(job: JobRecord, expectedCompleted: number): Promise<
   for (let round = 0; round < SWEEP_MAX_ROUNDS; round++) {
     if (round > 0) await delay(SWEEP_RETRY_DELAY_MS);
     try {
-      const res = await fetch(`${SERVER_BASE}/api/jobs/${job.serverJobId}`);
+      const res = await fetch(apiUrl(`/api/jobs/${job.serverJobId}`));
       if (!res.ok) continue;
       const data = await res.json() as { ready: boolean[] };
       const tasks: Promise<boolean>[] = [];
@@ -554,10 +604,16 @@ function onPcmArrived(_id: string): void {
  * (not when synthesis finishes — the caller drives that via subscribe).
  */
 export async function createJob(opts: CreateJobOpts): Promise<JobRecord> {
-  const res = await fetch(`${SERVER_BASE}/api/jobs`, {
+  const res = await fetch(apiUrl('/api/jobs'), {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ text: opts.text, voice: opts.voice, title: opts.title }),
+    body: JSON.stringify({
+      text: opts.text,
+      voice: opts.voice,
+      title: opts.title,
+      pdfName: opts.pdfName,
+      engine: opts.engine ?? 'auto',
+    }),
   });
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
@@ -565,6 +621,8 @@ export async function createJob(opts: CreateJobOpts): Promise<JobRecord> {
   }
   const data = await res.json() as {
     jobId: string;
+    engine?: 'fast' | 'kokoro';
+    serverDownload?: boolean;
     voice: string;
     title: string;
     totalSentences: number;
@@ -579,6 +637,9 @@ export async function createJob(opts: CreateJobOpts): Promise<JobRecord> {
     serverJobId: data.jobId,
     title: data.title,
     voice: data.voice,
+    engine: data.engine,
+    serverDownload: data.serverDownload,
+    audioSeconds: 0,
     sentences: data.sentences,
     text: opts.text,
     sampleRate: data.sampleRate,
@@ -595,33 +656,114 @@ export async function createJob(opts: CreateJobOpts): Promise<JobRecord> {
   return job;
 }
 
+interface ServerJobSummary {
+  jobId: string;
+  engine?: 'fast' | 'kokoro';
+  serverDownload?: boolean;
+  hasMp3?: boolean;
+  title: string;
+  pdfName?: string;
+  voice: string;
+  status: JobStatus;
+  completed: number;
+  failed: number;
+  total: number;
+  totalAudioSec?: number;
+  sampleRate?: number;
+  createdAt: number;
+  finishedAt?: number | null;
+}
+
 /**
- * Load every persisted job into memory and (re)connect any that were
- * running when the tab last closed. Called once at app boot.
+ * Load every persisted job into memory, sync active/completed jobs from the
+ * local server (so jobs started on Mac show up on Phone), and reconnect any
+ * running SSE streams. Called once at app boot.
  */
 export async function resumeAll(): Promise<void> {
   const all = await allJobs();
   for (const j of all) cache.set(j.id, j);
   notify();
 
-  // Reconnect running jobs. If the server doesn't know about them we
-  // flip to 'interrupted'; the user can explicitly restart.
+  // Fetch the server's persisted job list once. If the server is offline or
+  // this is a static Vercel deploy (HTML fallback), bail out cleanly and keep
+  // local IDB jobs untouched.
+  let serverJobs: ServerJobSummary[];
+  try {
+    const res = await fetch(apiUrl('/api/jobs'));
+    if (!isJsonResponse(res)) return;
+    const body = (await res.json()) as { jobs?: ServerJobSummary[] };
+    if (!Array.isArray(body.jobs)) return;
+    serverJobs = body.jobs;
+  } catch {
+    return;
+  }
+
+  const serverById = new Map<string, ServerJobSummary>();
+  for (const sj of serverJobs) {
+    if (sj?.jobId) serverById.set(sj.jobId, sj);
+  }
+
+  const knownServerIds = new Set<string>();
   for (const j of all) {
-    if (j.status === 'running' || j.status === 'paused') {
-      // Even paused jobs get a quick probe so we surface 'interrupted'
-      // without forcing the user to resume-and-discover.
-      try {
-        const res = await fetch(`${SERVER_BASE}/api/jobs/${j.serverJobId}`);
-        if (res.status === 404) {
-          await markInterrupted(j.id);
-          continue;
-        }
-      } catch {
-        // server unreachable; don't mark interrupted (could just be
-        // offline), leave as-is and try again next boot
-        continue;
+    knownServerIds.add(j.serverJobId);
+    const sj = serverById.get(j.serverJobId);
+
+    if (!sj) {
+      if (j.status === 'running' || j.status === 'paused') {
+        await markInterrupted(j.id);
+      } else if (j.serverDownload && j.status === 'done') {
+        // Server-hosted audiobook was deleted on another device; prune stale row.
+        runtime.delete(j.id);
+        cache.delete(j.id);
+        await deleteJobRecord(j.id);
+        notify();
       }
-      if (j.status === 'running') openEventStream(j);
+      continue;
+    }
+
+    const updated: JobRecord = {
+      ...j,
+      engine: sj.engine ?? j.engine,
+      serverDownload: sj.serverDownload ?? j.serverDownload,
+      completedCount: sj.completed,
+      failedCount: sj.failed,
+      totalSentences: sj.total || j.totalSentences,
+      audioSeconds: sj.totalAudioSec ?? j.audioSeconds,
+      status: j.status === 'paused' && sj.status === 'running' ? 'paused' : sj.status,
+      finishedAt: sj.finishedAt ?? j.finishedAt,
+    };
+    await saveAndNotify(updated);
+
+    if (updated.status === 'running') {
+      openEventStream(updated);
+    }
+  }
+
+  // Import jobs created on other devices (e.g. converted on Mac → download on Phone).
+  for (const sj of serverJobs) {
+    if (!sj?.jobId || knownServerIds.has(sj.jobId) || sj.status === 'cancelled') continue;
+    const imported: JobRecord = {
+      id: `srv-${sj.jobId}`,
+      serverJobId: sj.jobId,
+      title: sj.title || 'Untitled',
+      voice: sj.voice || 'af_heart',
+      engine: sj.engine,
+      serverDownload: sj.serverDownload ?? true,
+      audioSeconds: sj.totalAudioSec ?? 0,
+      sentences: [],
+      text: '',
+      sampleRate: sj.sampleRate ?? 24000,
+      totalSentences: sj.total || 0,
+      completedCount: sj.completed || 0,
+      failedCount: sj.failed || 0,
+      status: sj.status,
+      createdAt: sj.createdAt || Date.now(),
+      finishedAt: sj.finishedAt ?? null,
+      pdfName: sj.pdfName || `${sj.title || 'Untitled'}.pdf`,
+    };
+    await saveAndNotify(imported);
+    if (imported.status === 'running') {
+      openEventStream(imported);
     }
   }
 }
@@ -657,19 +799,51 @@ export async function resumeJob(id: string): Promise<void> {
         cur.onerror = () => reject(cur.error);
       });
     });
-    const res = await fetch(`${SERVER_BASE}/api/jobs`, {
+    let restartText = job.text;
+    if (!restartText) {
+      try {
+        const detailRes = await fetch(apiUrl(`/api/jobs/${job.serverJobId}`));
+        if (isJsonResponse(detailRes)) {
+          const detail = (await detailRes.json()) as { sentences?: string[] };
+          if (Array.isArray(detail.sentences) && detail.sentences.length > 0) {
+            restartText = detail.sentences.join(' ');
+          }
+        }
+      } catch { /* ignore */ }
+    }
+    if (!restartText) {
+      throw new Error('Original text is not stored on this device — open the document from Library to convert again.');
+    }
+    const res = await fetch(apiUrl('/api/jobs'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ text: job.text, voice: job.voice, title: job.title }),
+      body: JSON.stringify({
+        text: restartText,
+        voice: job.voice,
+        title: job.title,
+        pdfName: job.pdfName,
+        engine: job.engine ?? 'auto',
+      }),
     });
     if (!res.ok) throw new Error('Failed to restart job on server.');
-    const data = await res.json() as { jobId: string; totalSentences: number; sampleRate: number };
+    const data = await res.json() as {
+      jobId: string;
+      engine?: 'fast' | 'kokoro';
+      serverDownload?: boolean;
+      totalSentences: number;
+      sentences?: string[];
+      sampleRate: number;
+    };
     await saveAndNotify({
       ...job,
       serverJobId: data.jobId,
+      engine: data.engine ?? job.engine,
+      serverDownload: data.serverDownload ?? job.serverDownload,
+      sentences: data.sentences ?? job.sentences,
       status: 'running',
       completedCount: 0,
       failedCount: 0,
+      audioSeconds: 0,
       totalSentences: data.totalSentences,
       sampleRate: data.sampleRate,
       createdAt: Date.now(),
@@ -696,15 +870,22 @@ export async function cancelJob(id: string): Promise<void> {
   closeEventStream(id);
   if (job.status === 'running' || job.status === 'paused') {
     try {
-      await fetch(`${SERVER_BASE}/api/jobs/${job.serverJobId}`, { method: 'DELETE' });
+      await fetch(apiUrl(`/api/jobs/${job.serverJobId}`), { method: 'DELETE' });
     } catch { /* ignore — client state of truth is what matters */ }
   }
   await saveAndNotify({ ...job, status: 'cancelled', finishedAt: Date.now() });
 }
 
-/** Fully remove a job + its PCM from the device. */
+/** Fully remove a job + its PCM from the device (and server persistence). */
 export async function deleteJob(id: string): Promise<void> {
+  const job = cache.get(id);
+  const deletedByCancel = job?.status === 'running' || job?.status === 'paused';
   await cancelJob(id);
+  if (job && !deletedByCancel && job.serverJobId) {
+    try {
+      await fetch(apiUrl(`/api/jobs/${job.serverJobId}`), { method: 'DELETE' });
+    } catch { /* ignore */ }
+  }
   closeEventStream(id);
   runtime.delete(id);
   cache.delete(id);
@@ -718,16 +899,45 @@ export async function deleteJob(id: string): Promise<void> {
  */
 export async function downloadJob(
   id: string,
-  format: 'wav' | 'mp3' = 'wav',
+  format: 'wav' | 'mp3' = 'mp3',
   sentenceGapMs = 150,
   onProgress?: (pct: number) => void,
 ): Promise<void> {
   const job = cache.get(id);
   if (!job) throw new Error('job not found');
+
+  const filename = filenameFromPdfName(job.pdfName, format === 'mp3' ? '.mp3' : '.wav');
+
+  // Fast server-direct download: streams assembled MP3 (via native ffmpeg) or
+  // WAV straight from disk to the browser's download manager — zero IDB reads,
+  // zero browser RAM spikes, zero single-threaded JS lamejs encoding.
+  if (job.serverDownload) {
+    const check = await fetch(apiUrl(`/api/jobs/${job.serverJobId}`));
+    if (check.status === 404) {
+      await markInterrupted(job.id);
+      throw new Error('Audio expired on server (server restarted). Click Restart to regenerate.');
+    }
+    if (!check.ok) {
+      throw new Error(`Server returned ${check.status} for job download.`);
+    }
+    onProgress?.(50);
+    const url =
+      apiUrl(`/api/jobs/${job.serverJobId}/download`) +
+      `?format=${encodeURIComponent(format)}&silenceMs=${encodeURIComponent(String(sentenceGapMs))}`;
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    a.rel = 'noopener';
+    document.body.appendChild(a);
+    a.click();
+    setTimeout(() => a.remove(), 1500);
+    onProgress?.(100);
+    return;
+  }
+
   const pcms = await getAllPcm(id);
   if (pcms.length === 0) throw new Error('No audio stored for this job yet.');
 
-  const filename = filenameFromPdfName(job.pdfName, format === 'mp3' ? '.mp3' : '.wav');
   const stream = format === 'mp3'
     ? encodeMp3Stream(pcms, job.sampleRate, sentenceGapMs, 128,
         onProgress ? (idx, total) => onProgress(Math.round((idx / total) * 100)) : undefined)

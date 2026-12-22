@@ -11,6 +11,7 @@
  */
 
 import { beforeEach, afterEach, describe, it, expect, vi } from 'vitest';
+import { IDBFactory } from 'fake-indexeddb';
 
 /* ------------------------------------------------------------------ */
 /* MockEventSource                                                       */
@@ -73,6 +74,10 @@ type JobsModule = typeof import('../jobs');
 let jobs: JobsModule;
 
 beforeEach(async () => {
+  // Fresh IndexedDB per test so records persisted in earlier tests cannot
+  // bleed into subsequent resumeAll() assertions.
+  vi.stubGlobal('indexedDB', new IDBFactory());
+
   // Reset MockEventSource instance list before each test
   MockEventSource.instances = [];
 
@@ -308,5 +313,182 @@ describe('jobs state machine', () => {
 
     expect(cb).toHaveBeenCalled();
     unsub();
+  });
+
+  /* 10. serverDownload job skips per-chunk PCM fetches and completes immediately */
+  it('serverDownload job skips per-chunk PCM fetches and transitions directly to done', async () => {
+    const fetchMock = fetch as ReturnType<typeof vi.fn>;
+    fetchMock.mockResolvedValueOnce(
+      ok({
+        jobId: 'srv-fast-1',
+        engine: 'fast',
+        serverDownload: true,
+        ...defaults,
+      }),
+    );
+
+    const job = await jobs.createJob({
+      text: 'a b c',
+      voice: 'af_heart',
+      title: 'Fast Book',
+      pdfName: 'book.pdf',
+      engine: 'fast',
+    });
+
+    expect(job.serverDownload).toBe(true);
+    expect(job.engine).toBe('fast');
+
+    const es = MockEventSource.instances[MockEventSource.instances.length - 1];
+    es.emit('progress', { idx: 0, completed: 1, failed: 0, total: 3, totalAudioSec: 45 });
+    es.emit('done', { completed: 3, failed: 0, total: 3, totalAudioSec: 135 });
+
+    await new Promise((r) => setTimeout(r, 30));
+
+    // Only the initial POST /api/jobs should have been called — zero /pcm/ GETs!
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const updated = jobs.listJobs()[0];
+    expect(updated.status).toBe('done');
+    expect(updated.audioSeconds).toBe(135);
+    expect(await jobs.storedPcmCount(job.id)).toBe(0);
+  });
+
+  /* 11. downloadJob on serverDownload job triggers direct server download */
+  it('downloadJob on serverDownload job uses direct server download URL', async () => {
+    const fetchMock = fetch as ReturnType<typeof vi.fn>;
+    fetchMock
+      .mockResolvedValueOnce(
+        ok({
+          jobId: 'srv-fast-2',
+          engine: 'fast',
+          serverDownload: true,
+          ...defaults,
+        }),
+      )
+      .mockResolvedValueOnce(ok({ jobId: 'srv-fast-2', status: 'done' }));
+
+    const job = await jobs.createJob({
+      text: 'a b c',
+      voice: 'af_heart',
+      title: 'Fast Book',
+      pdfName: 'book.pdf',
+      engine: 'fast',
+    });
+
+    const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+    const progressCalls: number[] = [];
+    await jobs.downloadJob(job.id, 'mp3', 150, (p) => progressCalls.push(p));
+
+    expect(clickSpy).toHaveBeenCalledTimes(1);
+    expect(progressCalls).toEqual([50, 100]);
+    clickSpy.mockRestore();
+  });
+
+  /* 12. relative same-origin API URLs (no hardcoded localhost) */
+  it('uses relative same-origin /api/jobs URLs so LAN & phone clients reach the host', async () => {
+    const fetchMock = fetch as ReturnType<typeof vi.fn>;
+    fetchMock.mockResolvedValueOnce(ok({ jobId: 'srv-rel-1', ...defaults }));
+
+    await jobs.createJob({ text: 'a b c', voice: 'af_heart', title: 'Test', pdfName: 'test.pdf' });
+
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/jobs');
+    expect(MockEventSource.instances[0].url).toBe('/api/jobs/srv-rel-1/events');
+  });
+
+  /* 13. resumeAll syncs jobs from the server (Mac → Phone) and reconciles status */
+  it('resumeAll imports server jobs from other devices and updates local status', async () => {
+    const fetchMock = fetch as ReturnType<typeof vi.fn>;
+    fetchMock.mockResolvedValueOnce(
+      ok({
+        jobs: [
+          {
+            jobId: 'mac-done-1',
+            engine: 'kokoro',
+            serverDownload: true,
+            hasMp3: true,
+            title: 'Book From Mac',
+            pdfName: 'Book From Mac.pdf',
+            voice: 'af_heart',
+            status: 'done',
+            completed: 10,
+            failed: 0,
+            total: 10,
+            totalAudioSec: 120,
+            sampleRate: 24000,
+            createdAt: 1000,
+            finishedAt: 2000,
+          },
+          {
+            jobId: 'mac-run-2',
+            engine: 'fast',
+            serverDownload: true,
+            hasMp3: false,
+            title: 'In Progress On Mac',
+            pdfName: 'In Progress.pdf',
+            voice: 'af_heart',
+            status: 'running',
+            completed: 3,
+            failed: 0,
+            total: 10,
+            totalAudioSec: 30,
+            sampleRate: 24000,
+            createdAt: 3000,
+            finishedAt: null,
+          },
+        ],
+      }),
+    );
+
+    await jobs.resumeAll();
+
+    const list = jobs.listJobs();
+    expect(list).toHaveLength(2);
+    expect(list[0].serverJobId).toBe('mac-run-2');
+    expect(list[0].status).toBe('running');
+    expect(list[1].serverJobId).toBe('mac-done-1');
+    expect(list[1].status).toBe('done');
+    expect(list[1].serverDownload).toBe(true);
+    // Live SSE should have opened for the running server job, not the finished one.
+    expect(MockEventSource.instances.map((es) => es.url)).toEqual(['/api/jobs/mac-run-2/events']);
+  });
+
+  /* 14. resumeAll ignores HTML SPA fallback responses (e.g. Vercel static deploy) */
+  it('resumeAll ignores non-JSON HTML responses gracefully', async () => {
+    await createJobHelper();
+    (fetch as ReturnType<typeof vi.fn>).mockResolvedValueOnce(
+      new Response('<!doctype html><html></html>', {
+        status: 200,
+        headers: { 'Content-Type': 'text/html' },
+      }),
+    );
+
+    await jobs.resumeAll();
+    expect(jobs.listJobs()).toHaveLength(1);
+    expect(jobs.listJobs()[0].status).toBe('running');
+  });
+
+  /* 15. deleteJob calls DELETE on server for completed jobs too */
+  it('deleteJob removes completed server-persisted jobs on the server too', async () => {
+    const fetchMock = fetch as ReturnType<typeof vi.fn>;
+    fetchMock
+      .mockResolvedValueOnce(
+        ok({ jobId: 'srv-done-del', engine: 'kokoro', serverDownload: true, ...defaults }),
+      )
+      .mockResolvedValueOnce(ok({ ok: true }));
+
+    const job = await jobs.createJob({
+      text: 'a b c',
+      voice: 'af_heart',
+      title: 'Done Book',
+      pdfName: 'done.pdf',
+    });
+    const es = MockEventSource.instances[MockEventSource.instances.length - 1];
+    es.emit('done', { completed: 3, failed: 0, total: 3, totalAudioSec: 10 });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(jobs.listJobs()[0].status).toBe('done');
+
+    await jobs.deleteJob(job.id);
+
+    expect(jobs.listJobs()).toHaveLength(0);
+    expect(fetchMock).toHaveBeenLastCalledWith('/api/jobs/srv-done-del', { method: 'DELETE' });
   });
 });

@@ -24,6 +24,7 @@
 import { KokoroTTS, env as kokoroEnv } from 'kokoro-js';
 import { env as transformersEnv } from '@huggingface/transformers';
 import { encodeWav as encodeWavBlob } from './audio';
+import { apiUrl, isJsonResponse } from './api';
 
 /* -------- Self-hosted model delivery --------
  * We serve the Kokoro ONNX + tokenizer + config from our own origin
@@ -178,47 +179,59 @@ const DEFAULT_DTYPE: 'fp32' | 'fp16' | 'q8' | 'q4' | 'q4f16' = 'q8';
 
 /* -------- Local server backend ------------------------------------- */
 /**
- * Endpoint for the Node-side Kokoro server. In dev the Vite server
- * and the API both run on localhost. On Vercel this host is
- * unreachable and the probe fails fast, falling back to in-browser
- * kokoro-js.
+ * Endpoint for the Node-side Kokoro server. Defaults to same-origin ('')
+ * so Vite's `/api` proxy (dev) and Express static serving (prod/LAN/phone)
+ * work seamlessly without hardcoding `localhost`. On static deploys with
+ * no backend (e.g. Vercel), `/api/health` fails fast or returns SPA HTML
+ * (rejected by `isJsonResponse`), falling back to in-browser kokoro-js.
  *
- * Overridable with VITE_KOKORO_SERVER for non-default setups.
+ * Overridable with VITE_KOKORO_SERVER for split-origin setups.
  */
-const SERVER_BASE: string =
-  (import.meta as any).env?.VITE_KOKORO_SERVER || 'http://localhost:3101';
-
-interface ServerHealth { ready: boolean; voices: string[]; sampleRate: number; dtype: string }
+interface ServerHealth {
+  ready: boolean;
+  voices: string[];
+  sampleRate: number;
+  dtype: string;
+  fastTts?: boolean;
+  mlxGpu?: boolean;
+  ffmpeg?: boolean;
+  lanIp?: string | null;
+}
 
 /**
  * One-shot probe of /api/health. Resolves with the parsed body on a
- * ready server, or null on any failure (unreachable, non-200, not
- * ready, timeout). Intentionally silent — the fallback path is
- * expected on the deployed demo.
+ * ready server, or null on any failure (unreachable, non-200, HTML SPA
+ * fallback, not ready, timeout). Intentionally silent — the fallback
+ * path is expected on static deploys.
  */
 async function probeLocalServer(timeoutMs = 1500): Promise<ServerHealth | null> {
   if (typeof fetch === 'undefined') return null;
   try {
     const ctl = new AbortController();
     const t = setTimeout(() => ctl.abort(), timeoutMs);
-    const res = await fetch(`${SERVER_BASE}/api/health`, { signal: ctl.signal });
+    const res = await fetch(apiUrl('/api/health'), { signal: ctl.signal });
     clearTimeout(t);
-    if (!res.ok) return null;
+    if (!isJsonResponse(res)) return null;
     const body = (await res.json()) as ServerHealth;
-    return body.ready ? body : null;
+    return body && typeof body === 'object' && body.ready ? body : null;
   } catch {
     return null;
   }
 }
 
 /**
- * Resolved lazily on first TTSEngine use so startup isn't blocked. A
- * pending promise means "probe in flight"; null means "probed, not
- * available — use browser fallback".
+ * Resolved lazily on first TTSEngine use so startup isn't blocked. Positive
+ * probes are cached; negative probes clear the slot so a later retry can
+ * discover the server once workers finish warming up.
  */
 let serverHealthPromise: Promise<ServerHealth | null> | null = null;
 function getServerHealth(): Promise<ServerHealth | null> {
-  if (!serverHealthPromise) serverHealthPromise = probeLocalServer();
+  if (!serverHealthPromise) {
+    serverHealthPromise = probeLocalServer().then((health) => {
+      if (!health) serverHealthPromise = null;
+      return health;
+    });
+  }
   return serverHealthPromise;
 }
 
@@ -462,7 +475,7 @@ export class TTSEngine {
       // Server returns raw Float32 PCM + sample rate header. Wrap in a
       // minimal WAV container so the caller (preview playback) can hand
       // it straight to an <audio> or AudioContext.decodeAudioData.
-      const res = await fetch(`${SERVER_BASE}/api/generate`, {
+      const res = await fetch(apiUrl('/api/generate'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ text, voice }),
@@ -505,7 +518,7 @@ export class TTSEngine {
 
     if (this.serverHealth) {
       const ctl = new AbortController();
-      const res = await fetch(`${SERVER_BASE}/api/stream`, {
+      const res = await fetch(apiUrl('/api/stream'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ text, voice }),

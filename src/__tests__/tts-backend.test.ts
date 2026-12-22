@@ -223,4 +223,22 @@ describe('TTSEngine backend mode', () => {
     expect(fresh.isServerBacked()).toBe(false);
     expect(fresh.getStatus()).toBe('ready');
   });
+
+  /* 7. HTML SPA fallback on /api/health (e.g. Vercel rewrite) falls back cleanly to browser */
+  it('treats 200 text/html SPA fallback on /api/health as no server and falls back to browser', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response('<!doctype html><html></html>', {
+        status: 200,
+        headers: { 'Content-Type': 'text/html' },
+      }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const engine = ttsModule.TTSEngine.getInstance();
+    await engine.loadModel();
+
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/health');
+    expect(engine.isServerBacked()).toBe(false);
+    expect(engine.getStatus()).toBe('ready');
+  });
 });

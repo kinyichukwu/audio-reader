@@ -116,3 +116,81 @@ describe('library IndexedDB operations', () => {
     expect(all[2].id).toBe('doc-old');
   });
 });
+
+describe('library server sync', () => {
+  it('pulls server documents, applies tombstones, merges newer progress, and pushes local-only docs', async () => {
+    const localOnly = makeDoc({ id: 'local-1', name: 'Phone Upload.pdf', addedAt: 1000, updatedAt: 1000 });
+    const deletedElsewhere = makeDoc({ id: 'del-1', name: 'Old Doc.pdf', addedAt: 900 });
+    const sharedLocal = makeDoc({
+      id: 'shared-1',
+      name: 'Shared Book.pdf',
+      lastReadIndex: 2,
+      addedAt: 1500,
+      updatedAt: 1500,
+    });
+    await lib.putDocument(localOnly);
+    await lib.putDocument(deletedElsewhere);
+    await lib.putDocument(sharedLocal);
+
+    const fromMac = makeDoc({ id: 'mac-1', name: 'Mac Book.pdf', addedAt: 2000, updatedAt: 2000 });
+    const sharedServer = makeDoc({
+      id: 'shared-1',
+      name: 'Shared Book.pdf',
+      lastReadIndex: 9,
+      addedAt: 1500,
+      updatedAt: 3000,
+    });
+
+    const fetchMock = vi.fn().mockImplementation(async (url: unknown, opts?: RequestInit) => {
+      if (String(url) === '/api/library' && (!opts || !opts.method || opts.method === 'GET')) {
+        return new Response(
+          JSON.stringify({ documents: [fromMac, sharedServer], deletedIds: ['del-1'] }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    try {
+      const merged = await lib.syncLibraryFromServer();
+      const ids = merged.map((d) => d.id);
+      expect(ids).toEqual(['mac-1', 'shared-1', 'local-1']);
+      expect(merged.find((d) => d.id === 'shared-1')?.lastReadIndex).toBe(9);
+      expect(await lib.getDocument('del-1')).toBeUndefined();
+
+      // Local-only document should have been pushed up to the server.
+      expect(fetchMock).toHaveBeenCalledWith(
+        '/api/library/local-1',
+        expect.objectContaining({ method: 'PUT' }),
+      );
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('keeps local IndexedDB documents intact when /api/library returns HTML SPA fallback', async () => {
+    const doc = makeDoc({ id: 'offline-1', name: 'Offline.pdf' });
+    await lib.putDocument(doc);
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(
+        new Response('<!doctype html><html></html>', {
+          status: 200,
+          headers: { 'Content-Type': 'text/html' },
+        }),
+      ),
+    );
+    try {
+      const result = await lib.syncLibraryFromServer();
+      expect(result).toHaveLength(1);
+      expect(result[0].id).toBe('offline-1');
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+});

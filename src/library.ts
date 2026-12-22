@@ -6,6 +6,8 @@
  * the actual document text and thumbnails so they survive refreshes.
  */
 
+import { apiUrl, isJsonResponse } from './api';
+
 export interface DocumentRecord {
   id: string;
   name: string;
@@ -14,6 +16,7 @@ export interface DocumentRecord {
   lastReadIndex: number;
   totalSentences: number;
   addedAt: number;
+  updatedAt?: number;
 }
 
 const DB_NAME = 'aa-library';
@@ -99,4 +102,117 @@ export async function updateProgress(id: string, index: number): Promise<void> {
       store.put(doc);
     }
   });
+}
+
+/* ------------------------------------------------------------------ */
+/* Optional server sync (Mac ↔ Phone shared library)                    */
+/* ------------------------------------------------------------------ */
+/* All helpers fail silently when offline or running on a static host   */
+/* (e.g. Vercel without a Node backend), leaving IndexedDB authoritative.*/
+
+/** Persist a document to the local server so other devices can see it. */
+export async function pushDocumentToServer(doc: DocumentRecord): Promise<void> {
+  if (typeof fetch === 'undefined') return;
+  try {
+    await fetch(apiUrl(`/api/library/${encodeURIComponent(doc.id)}`), {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...doc, updatedAt: doc.updatedAt ?? Date.now() }),
+    });
+  } catch { /* offline / static deploy — ignore */ }
+}
+
+/** Persist reading position to the local server. */
+export async function pushProgressToServer(id: string, lastReadIndex: number): Promise<void> {
+  if (typeof fetch === 'undefined') return;
+  try {
+    await fetch(apiUrl(`/api/library/${encodeURIComponent(id)}/progress`), {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ lastReadIndex, updatedAt: Date.now() }),
+    });
+  } catch { /* offline / static deploy — ignore */ }
+}
+
+/** Delete a document on the local server (records a tombstone for other devices). */
+export async function deleteDocumentFromServer(id: string): Promise<void> {
+  if (typeof fetch === 'undefined') return;
+  try {
+    await fetch(apiUrl(`/api/library/${encodeURIComponent(id)}`), {
+      method: 'DELETE',
+    });
+  } catch { /* offline / static deploy — ignore */ }
+}
+
+/**
+ * Bi-directionally merge the device's IndexedDB library with the local
+ * server's persisted library.
+ *
+ *   1. Apply server tombstones (remove docs deleted on another device).
+ *   2. Pull docs from the server (taking the newer reading position if a
+ *      doc exists on both devices).
+ *   3. Push local-only docs up to the server so books added on one device
+ *      immediately appear on others.
+ *
+ * Returns the merged, newest-first list. Falls back cleanly to local IDB
+ * if no server is reachable.
+ */
+export async function syncLibraryFromServer(): Promise<DocumentRecord[]> {
+  const localDocs = await getAllDocuments();
+  if (typeof fetch === 'undefined') return localDocs;
+
+  let serverDocs: DocumentRecord[];
+  let deletedIds: string[];
+  try {
+    const res = await fetch(apiUrl('/api/library'));
+    if (!isJsonResponse(res)) return localDocs;
+    const body = (await res.json()) as {
+      documents?: DocumentRecord[];
+      deletedIds?: string[];
+    };
+    if (!Array.isArray(body.documents)) return localDocs;
+    serverDocs = body.documents;
+    deletedIds = Array.isArray(body.deletedIds) ? body.deletedIds : [];
+  } catch {
+    return localDocs;
+  }
+
+  const deletedSet = new Set(deletedIds);
+  const localById = new Map<string, DocumentRecord>();
+  for (const d of localDocs) {
+    if (deletedSet.has(d.id)) {
+      await deleteDocument(d.id);
+    } else {
+      localById.set(d.id, d);
+    }
+  }
+
+  const serverIds = new Set<string>();
+  for (const sDoc of serverDocs) {
+    if (!sDoc?.id || deletedSet.has(sDoc.id)) continue;
+    serverIds.add(sDoc.id);
+    const lDoc = localById.get(sDoc.id);
+    if (!lDoc) {
+      await putDocument(sDoc);
+    } else {
+      const sTs = sDoc.updatedAt ?? sDoc.addedAt ?? 0;
+      const lTs = lDoc.updatedAt ?? lDoc.addedAt ?? 0;
+      if (sTs > lTs && sDoc.lastReadIndex !== lDoc.lastReadIndex) {
+        await putDocument({ ...lDoc, lastReadIndex: sDoc.lastReadIndex, updatedAt: sDoc.updatedAt });
+      } else if (lTs > sTs && lDoc.lastReadIndex !== sDoc.lastReadIndex) {
+        void pushProgressToServer(lDoc.id, lDoc.lastReadIndex);
+      } else if (sDoc.lastReadIndex > lDoc.lastReadIndex) {
+        await putDocument({ ...lDoc, lastReadIndex: sDoc.lastReadIndex, updatedAt: sDoc.updatedAt });
+      }
+    }
+  }
+
+  // Push local-only docs (e.g. uploaded before sync or on another device) to server.
+  for (const lDoc of localById.values()) {
+    if (!serverIds.has(lDoc.id)) {
+      void pushDocumentToServer(lDoc);
+    }
+  }
+
+  return getAllDocuments();
 }

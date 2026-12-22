@@ -32,20 +32,39 @@
  * ORT's HandleScope bug rules out threads entirely.
  */
 
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { KokoroTTS } from 'kokoro-js';
-import { env } from '@huggingface/transformers';
+import { StyleTextToSpeech2Model, AutoTokenizer, env } from '@huggingface/transformers';
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
 
 env.allowRemoteModels = false;
-env.cacheDir = '../public/models';
+env.cacheDir = resolve(__dirname, '../public/models');
 env.backends.onnx.wasm.numThreads = 1;
 
 const MODEL_ID = 'onnx-community/Kokoro-82M-v1.0-ONNX';
 const DTYPE = process.env.DTYPE || 'q8';
+// Default to 1 intra-op thread per worker so N forked workers don't oversubscribe
+// the CPU with N × coreCount threads fighting over spinlocks.
+const ORT_THREADS = Math.max(1, Number(process.env.ORT_THREADS || 1));
 
 let tts = null;
 
 async function boot() {
-    tts = await KokoroTTS.from_pretrained(MODEL_ID, { dtype: DTYPE });
+    const [model, tokenizer] = await Promise.all([
+        StyleTextToSpeech2Model.from_pretrained(MODEL_ID, {
+            dtype: DTYPE,
+            session_options: {
+                intraOpNumThreads: ORT_THREADS,
+                interOpNumThreads: 1,
+                executionMode: 'sequential',
+                graphOptimizationLevel: 'all',
+            },
+        }),
+        AutoTokenizer.from_pretrained(MODEL_ID),
+    ]);
+    tts = new KokoroTTS(model, tokenizer);
     process.send({ type: 'ready', pid: process.pid });
 }
 
@@ -57,13 +76,12 @@ process.on('message', async (msg) => {
     const { id, text, voice } = msg;
     try {
         const out = await tts.generate(text, { voice });
-        // IPC uses JSON — serialize the Float32Array as a plain number[].
-        // Array.from() is the simplest path; for ~100k samples it's fast
-        // enough that the ORT compute dwarfs it.
+        // Forked with serialization: 'advanced' (V8 structured clone), so
+        // Float32Array transfers in raw binary with zero JSON float overhead.
         process.send({
             id,
             ok: true,
-            pcm: Array.from(out.audio),
+            pcm: out.audio,
             sampleRate: out.sampling_rate,
         });
     } catch (err) {

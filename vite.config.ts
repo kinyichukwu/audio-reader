@@ -49,6 +49,20 @@ function serveOrtInDev(): Plugin {
   }
 }
 
+const apiTarget =
+  process.env.VITE_KOKORO_SERVER ||
+  `http://127.0.0.1:${process.env.API_PORT || process.env.PORT || 3101}`
+
+const apiProxy = {
+  '/api': {
+    target: apiTarget,
+    changeOrigin: true,
+    // Keep SSE streams (/api/jobs/:id/events) and large downloads open indefinitely.
+    timeout: 0,
+    proxyTimeout: 0,
+  },
+}
+
 // https://vitejs.dev/config/
 export default defineConfig({
   plugins: [
@@ -112,8 +126,18 @@ export default defineConfig({
   //
   // Non-default port: the user commonly has 5173 in use. 5174 keeps us
   // out of their way. Override with `vite --port NNNN` if needed.
+  // `host: true` binds 0.0.0.0 so phones on the same Wi-Fi can open the LAN URL
+  // shown in Settings, and `/api` proxies to the local Node TTS server so the
+  // phone never hits `localhost:3101`.
   server: {
+    host: true,
     port: 5174,
     strictPort: false,
+    proxy: apiProxy,
+  },
+  preview: {
+    host: true,
+    port: 5174,
+    proxy: apiProxy,
   },
 })

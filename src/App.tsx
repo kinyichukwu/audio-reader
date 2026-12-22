@@ -32,13 +32,19 @@ import {
   totalStoredBytes,
   clearTerminalJobs,
   type JobRecord,
+  type JobEngine,
 } from './jobs';
 import {
   getAllDocuments,
   putDocument,
   updateProgress as updateLibraryProgress,
   deleteDocument as deleteLibraryDocument,
+  syncLibraryFromServer,
+  pushDocumentToServer,
+  pushProgressToServer,
+  deleteDocumentFromServer,
 } from './library';
+import { apiUrl, isJsonResponse } from './api';
 import {
   getSummary,
   putSummary,
@@ -75,6 +81,7 @@ interface Settings {
   autoScroll: boolean;
   preferredFormat: 'wav' | 'mp3';
   ttsBackend: TTSBackendMode;
+  exportEngine: JobEngine;
 }
 
 const VOICES: VoiceOption[] = PIPER_VOICES.map((v) => ({
@@ -97,8 +104,9 @@ const DEFAULT_SETTINGS: Settings = {
   speed: 1,
   highlightColor: 'rgba(248,160,16,0.28)',
   autoScroll: true,
-  preferredFormat: 'wav',
+  preferredFormat: 'mp3',
   ttsBackend: 'auto',
+  exportEngine: 'kokoro',
 };
 
 const NAV_ITEMS: Array<{ id: ViewName; label: string; icon: string }> = [
@@ -170,17 +178,28 @@ export default function App() {
     return localStorage.getItem('aa-active-doc-id');
   });
 
-  // Load library on boot
+  // Load local library immediately, then merge with the local server so
+  // documents added on Mac automatically appear on Phone (and vice versa).
   useEffect(() => {
-    getAllDocuments().then((docs) => {
-      setDocuments(docs);
-      // If we have an activeDocId from localStorage, sync the currentIndex
+    let active = true;
+    const syncActiveIndex = (docs: Document[]) => {
       const activeId = localStorage.getItem('aa-active-doc-id');
       if (activeId) {
         const doc = docs.find((d) => d.id === activeId);
         if (doc) setCurrentIndex(doc.lastReadIndex);
       }
+    };
+    getAllDocuments().then((docs) => {
+      if (!active) return;
+      setDocuments(docs);
+      syncActiveIndex(docs);
+      return syncLibraryFromServer();
+    }).then((merged) => {
+      if (!active || !merged) return;
+      setDocuments(merged);
+      syncActiveIndex(merged);
     }).catch(console.error);
+    return () => { active = false; };
   }, []);
 
   // Persist active session state
@@ -287,31 +306,90 @@ export default function App() {
   // bring back the Vercel/browser-only build. Unused on the local server.
   const exportCancelRef = useRef(false);
 
-  // LAN URL for QR code in Settings — fetched once on mount from /api/health.
+  // LAN URL for QR code + backend capability flags (fastTts, mlxGpu, ffmpeg)
+  // fetched from /api/health. Retries briefly on boot in case the Node server
+  // is still binding while Vite opens the tab.
   const [lanUrl, setLanUrl] = useState<string | null>(null);
+  const [serverCaps, setServerCaps] = useState<{
+    available: boolean;
+    fastTts: boolean;
+    mlxGpu: boolean;
+    ffmpeg: boolean;
+  }>({ available: false, fastTts: false, mlxGpu: false, ffmpeg: false });
+  const [jobsReady, setJobsReady] = useState(false);
 
   // Subscribe to the jobs store. resumeAll() reconnects any running jobs
-  // that were persisted last session — this is what makes "close tab,
-  // come back later" work without losing progress.
+  // persisted last session AND imports completed/active jobs from the server
+  // so Mac ↔ Phone share the same Audio Jobs list.
   useEffect(() => {
     let mounted = true;
     const unsub = subscribeJobs(() => { if (mounted) setJobsTick((t) => t + 1); });
-    resumeAllJobs().catch((err) => console.warn('[jobs] resumeAll failed', err));
+    resumeAllJobs()
+      .catch((err) => console.warn('[jobs] resumeAll failed', err))
+      .finally(() => {
+        if (!mounted) return;
+        // Mark jobs that were ALREADY completed before this tab loaded so
+        // opening the app on a phone doesn't spam automatic downloads for
+        // historical audiobooks.
+        let changed = false;
+        for (const j of listJobs()) {
+          if (j.status === 'done' && !downloadedRef.current.has(j.id)) {
+            downloadedRef.current.add(j.id);
+            changed = true;
+          }
+        }
+        if (changed) {
+          try {
+            localStorage.setItem('aa-downloaded-jobs', JSON.stringify([...downloadedRef.current]));
+          } catch {}
+        }
+        setJobsReady(true);
+      });
     return () => { mounted = false; unsub(); };
   }, []);
 
-  // Probe /api/health once on mount to get the server's LAN IP. We let the
-  // client append its own port so the QR code is always correct regardless
-  // of which Vite port is actually in use.
+  // Probe /api/health on mount to discover server capabilities & LAN IP.
   useEffect(() => {
-    fetch('/api/health')
-      .then((r) => r.json())
-      .then((data) => {
-        if (data.lanIp) {
-          setLanUrl(`http://${data.lanIp}:${window.location.port || '5174'}`);
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+
+    const probe = async (attempt: number) => {
+      try {
+        const res = await fetch(apiUrl('/api/health'));
+        if (!isJsonResponse(res)) throw new Error('non-json health response');
+        const data = (await res.json()) as {
+          lanIp?: string | null;
+          fastTts?: boolean;
+          mlxGpu?: boolean;
+          ffmpeg?: boolean;
+        };
+        if (cancelled) return;
+        setServerCaps({
+          available: true,
+          fastTts: Boolean(data.fastTts),
+          mlxGpu: Boolean(data.mlxGpu),
+          ffmpeg: Boolean(data.ffmpeg),
+        });
+        const host = window.location.hostname;
+        const isLoopback = host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '[::1]';
+        if (!isLoopback) {
+          setLanUrl(window.location.origin);
+        } else if (data.lanIp) {
+          const port = window.location.port ? `:${window.location.port}` : '';
+          setLanUrl(`http://${data.lanIp}${port}`);
         }
-      })
-      .catch(() => { /* server not running — ignore */ });
+      } catch {
+        if (!cancelled && attempt < 3) {
+          timer = setTimeout(() => { void probe(attempt + 1); }, 2000);
+        }
+      }
+    };
+
+    void probe(0);
+    return () => {
+      cancelled = true;
+      if (timer) clearTimeout(timer);
+    };
   }, []);
 
   const jobs = useMemo(() => listJobs(), [jobsTick]);
@@ -320,13 +398,23 @@ export default function App() {
     [jobs, primaryJobId],
   );
 
-  // Refresh stored-MB counter whenever the jobs store ticks.
+  // Refresh stored-MB counter ONLY when Settings is open (and not on every
+  // chunk progress tick — scanning the entire IDB pcm store on every chunk was
+  // O(N^2) disk I/O on large books).
+  const jobsCountAndStatus = useMemo(
+    () => jobs.map((j) => `${j.id}:${j.status}`).join(','),
+    [jobs],
+  );
   useEffect(() => {
+    if (view !== 'settings') return;
     totalStoredBytes().then(b => setStoredMb(b / 1024 / 1024)).catch(() => {});
-  }, [jobsTick]);
+  }, [view, jobsCountAndStatus]);
 
   // Auto-download when a running job finishes — once per job-id.
+  // Waits until initial resumeAll() finishes so pre-existing completed jobs
+  // synced from the server don't trigger surprise downloads on boot.
   useEffect(() => {
+    if (!jobsReady) return;
     for (const j of jobs) {
       if (j.status === 'done' && !downloadedRef.current.has(j.id)) {
         downloadedRef.current.add(j.id);
@@ -341,7 +429,7 @@ export default function App() {
         });
       }
     }
-  }, [jobs, settings.preferredFormat]);
+  }, [jobs, jobsReady, settings.preferredFormat]);
 
   // `exporting` / `exportProgress` shape kept for the existing ExportAudioCard
   // so its inline progress UI continues to work unchanged. Derived live from
@@ -355,7 +443,7 @@ export default function App() {
         total: primaryJob.totalSentences,
         fraction: Math.min(1, primaryJob.completedCount / Math.max(1, primaryJob.totalSentences)),
         currentText: primaryJob.sentences[Math.max(0, primaryJob.completedCount - 1)],
-        audioSeconds: 0, // server doesn't aggregate this; UI shows progress by count.
+        audioSeconds: primaryJob.audioSeconds ?? 0,
       }
     : null;
 
@@ -588,6 +676,7 @@ export default function App() {
       docs.map((d) => (d.id === docId ? { ...d, lastReadIndex: index } : d))
     );
     updateLibraryProgress(docId, index).catch(console.error);
+    void pushProgressToServer(docId, index);
   };
 
   const playFromIndex = (index: number) => {
@@ -682,14 +771,24 @@ export default function App() {
       // each page reference as we go so pdf.js can free its render cache.
       const thumbnail = await generateThumbnail(pdf);
 
-      let fullText = '';
-      for (let i = 1; i <= pdf.numPages; i++) {
-        const page = await pdf.getPage(i);
-        const textContent = await page.getTextContent();
-        fullText += textContent.items.map((item: any) => item.str).join(' ') + ' ';
-        // Help pdf.js release the page buffers on memory-pressure platforms
-        try { page.cleanup(); } catch { /* ignore */ }
+      // Extract pages in parallel batches of 8 for ~3-4x faster parsing of
+      // large 300+ page books while keeping memory bounded via page.cleanup().
+      const pageTexts: string[] = new Array(pdf.numPages);
+      const BATCH_SIZE = 8;
+      for (let start = 1; start <= pdf.numPages; start += BATCH_SIZE) {
+        const end = Math.min(pdf.numPages, start + BATCH_SIZE - 1);
+        const batch: Promise<void>[] = [];
+        for (let i = start; i <= end; i++) {
+          batch.push((async (pageNum: number) => {
+            const page = await pdf.getPage(pageNum);
+            const textContent = await page.getTextContent();
+            pageTexts[pageNum - 1] = textContent.items.map((item: any) => item.str).join(' ');
+            try { page.cleanup(); } catch { /* ignore */ }
+          })(i));
+        }
+        await Promise.all(batch);
       }
+      let fullText = pageTexts.join(' ');
 
       const chunks = fullText.match(/[^.!?]+[.!?]+|\s*[^.!?]+$/g) || [fullText];
       const validChunks = chunks.map(c => c.trim()).filter(c => c.length > 0);
@@ -711,6 +810,7 @@ export default function App() {
       };
       setDocuments(ds => [doc, ...ds]);
       putDocument(doc).catch(console.error);
+      void pushDocumentToServer(doc);
       setActiveDocId(id);
       setCurrentIndex(0);
       setView('reader');
@@ -776,6 +876,7 @@ export default function App() {
     }
     setDocuments(ds => ds.filter(d => d.id !== id));
     await deleteLibraryDocument(id);
+    void deleteDocumentFromServer(id);
   };
 
   const updateSettings = (patch: Partial<Settings>) => {
@@ -880,6 +981,7 @@ export default function App() {
           voice: settings.voice,
           title: activeDoc.name,
           pdfName: activeDoc.name,
+          engine: serverCaps.fastTts ? settings.exportEngine : 'kokoro',
         });
         setPrimaryJobId(job.id);
       } catch (err) {
@@ -1088,6 +1190,11 @@ export default function App() {
               exporting={exporting}
               exportProgress={exportProgress}
               onCancelExport={handleCancelExport}
+              exportEngine={settings.exportEngine}
+              onExportEngineChange={e => updateSettings({ exportEngine: e })}
+              serverAvailable={serverCaps.available}
+              fastTtsAvailable={serverCaps.fastTts}
+              mlxGpuAvailable={serverCaps.mlxGpu}
             />
           )}
           {view === 'settings' && (
@@ -1100,6 +1207,8 @@ export default function App() {
               lanUrl={lanUrl}
               storedMb={storedMb}
               hasTerminalJobs={jobs.some(j => ['done', 'cancelled', 'error'].includes(j.status))}
+              fastTtsAvailable={serverCaps.fastTts}
+              mlxGpuAvailable={serverCaps.mlxGpu}
             />
           )}
         </div>
@@ -1198,26 +1307,28 @@ const JobRow: React.FC<{ job: JobRecord; compact?: boolean }> = ({ job }) => {
       <div className="flex items-start justify-between gap-3">
         <div className="min-w-0 flex-1">
           <div className="font-label text-sm font-semibold truncate">{job.title}</div>
-          <div className="mt-0.5 text-[11px] font-label text-on-surface-variant flex gap-3">
+          <div className="mt-0.5 text-[11px] font-label text-on-surface-variant flex gap-3 flex-wrap">
             <span className={statusColor[job.status]}>{statusLabel[job.status]}</span>
-            <span>{job.completedCount} / {job.totalSentences} sentences</span>
-            <span>{job.voice}</span>
+            <span>{job.completedCount} / {job.totalSentences} chunks</span>
+            <span>{job.engine === 'fast' ? 'Fast' : job.engine === 'kokoro' ? 'Kokoro' : job.voice}</span>
           </div>
         </div>
         <div className="flex gap-1 shrink-0">
           {job.status === 'running' && (
             <>
-              <button
-                title="Stream WAV to disk as it generates"
-                onClick={() =>
-                  streamJobLive(job.id).catch((err) => {
-                    if (err.name !== 'AbortError') alert(`Live stream failed: ${err.message}`);
-                  })
-                }
-                className="w-8 h-8 rounded-full bg-surface-container-high flex items-center justify-center hover:bg-surface-container transition-colors"
-              >
-                <Icon name="download_for_offline" className="text-[16px]" />
-              </button>
+              {!job.serverDownload && (
+                <button
+                  title="Stream WAV to disk as it generates"
+                  onClick={() =>
+                    streamJobLive(job.id).catch((err) => {
+                      if (err.name !== 'AbortError') alert(`Live stream failed: ${err.message}`);
+                    })
+                  }
+                  className="w-8 h-8 rounded-full bg-surface-container-high flex items-center justify-center hover:bg-surface-container transition-colors"
+                >
+                  <Icon name="download_for_offline" className="text-[16px]" />
+                </button>
+              )}
               <button
                 title="Pause (keeps what's synthesized so far)"
                 onClick={() => pauseTtsJob(job.id).catch(() => {})}
@@ -1322,7 +1433,23 @@ const ExportAudioCard: React.FC<{
   onGenerate: () => void;
   onCancel: () => void;
   totalSentences: number;
-}> = ({ exporting, exportProgress, onGenerate, onCancel, totalSentences }) => {
+  exportEngine: JobEngine;
+  onExportEngineChange: (engine: JobEngine) => void;
+  serverAvailable: boolean;
+  fastTtsAvailable: boolean;
+  mlxGpuAvailable: boolean;
+}> = ({
+  exporting,
+  exportProgress,
+  onGenerate,
+  onCancel,
+  totalSentences,
+  exportEngine,
+  onExportEngineChange,
+  serverAvailable,
+  fastTtsAvailable,
+  mlxGpuAvailable,
+}) => {
   // When actively rendering, show progress + cancel.
   if (exporting) {
     const pct = Math.round((exportProgress?.fraction ?? 0) * 100);
@@ -1336,11 +1463,11 @@ const ExportAudioCard: React.FC<{
         <div className="flex items-center gap-2">
           <Icon name="graphic_eq" className="text-[18px] text-secondary" />
           <span className="font-label text-xs font-semibold tracking-wide uppercase">
-            Rendering audio…
+            Rendering audio… ({pct}%)
           </span>
         </div>
         <div className="mt-3 text-[11px] font-label text-on-surface-variant flex justify-between">
-          <span>{done} / {total} sentences</span>
+          <span>{done} / {total} chunks</span>
           <span>{mins}:{secs.toString().padStart(2, '0')} audio</span>
         </div>
         <div className="mt-2 h-1.5 bg-surface-container-highest rounded-full overflow-hidden">
@@ -1364,7 +1491,17 @@ const ExportAudioCard: React.FC<{
     );
   }
 
-  // Idle CTA.
+  // Idle CTA. Only expose the macOS Fast toggle when the connected server
+  // explicitly reports `fastTts: true` from /api/health.
+  const isFast = fastTtsAvailable && exportEngine === 'fast';
+  const kokoroLabel = mlxGpuAvailable ? 'Kokoro (GPU + CPU)' : 'Kokoro (Neural)';
+  const description = isFast
+    ? 'macOS native speech across all CPU cores with parallel ffmpeg MP3 encoding (~2–3 min for a 10-hour book, system voice).'
+    : mlxGpuAvailable
+      ? 'Real Kokoro-82M neural voice accelerated on both your Apple Silicon GPU (MLX) and all CPU cores, streamed straight from disk as MP3/WAV.'
+      : serverAvailable
+        ? 'Real Kokoro-82M neural voice synthesized on your local server and streamed straight from disk as MP3/WAV.'
+        : 'Synthesizes the entire document in-browser with Kokoro-82M and downloads an audio file for offline listening.';
   return (
     <div className="rounded-2xl p-5 bg-primary-container/70 border border-primary/20">
       <div className="flex items-center gap-2">
@@ -1373,19 +1510,35 @@ const ExportAudioCard: React.FC<{
           Take it offline
         </span>
       </div>
-      <p className="text-xs text-on-surface-variant mt-2 leading-relaxed">
-        Queue the whole PDF for background synthesis. Five workers
-        render sentences in parallel and each one is saved to this
-        device as it finishes, so you can close the tab, refresh, or
-        come back tomorrow — the job resumes automatically and
-        downloads as a single WAV when it's done.
+      {fastTtsAvailable && (
+        <div className="mt-3 flex bg-surface-container-lowest rounded-full p-1">
+          {([
+            { id: 'kokoro' as const, label: kokoroLabel },
+            { id: 'fast' as const, label: 'macOS Fast' },
+          ]).map((opt) => (
+            <button
+              key={opt.id}
+              onClick={() => onExportEngineChange(opt.id)}
+              className={`flex-1 py-1.5 rounded-full font-label text-[11px] transition-colors ${
+                (opt.id === 'fast' ? isFast : !isFast)
+                  ? 'bg-primary text-on-primary font-semibold'
+                  : 'text-on-surface-variant hover:text-on-surface'
+              }`}
+            >
+              {opt.label}
+            </button>
+          ))}
+        </div>
+      )}
+      <p className="text-xs text-on-surface-variant mt-2.5 leading-relaxed">
+        {description}
       </p>
       <button
         onClick={onGenerate}
         className="mt-4 w-full py-2.5 rounded-full bg-primary text-on-primary font-label text-sm font-semibold flex items-center justify-center gap-2 hover:scale-[.98] transition-transform"
       >
         <Icon name="queue_music" className="text-[18px]" />
-        Start audio job
+        Convert &amp; Download Audio
       </button>
     </div>
   );
@@ -2118,6 +2271,11 @@ const ReaderView: React.FC<{
   exporting: boolean;
   exportProgress: ExportProgress | null;
   onCancelExport: () => void;
+  exportEngine: JobEngine;
+  onExportEngineChange: (engine: JobEngine) => void;
+  serverAvailable: boolean;
+  fastTtsAvailable: boolean;
+  mlxGpuAvailable: boolean;
 }> = ({
   activeDoc,
   textChunks,
@@ -2142,6 +2300,11 @@ const ReaderView: React.FC<{
   exporting,
   exportProgress,
   onCancelExport,
+  exportEngine,
+  onExportEngineChange,
+  serverAvailable,
+  fastTtsAvailable,
+  mlxGpuAvailable,
 }) => {
   if (!activeDoc) {
     return (
@@ -2186,6 +2349,11 @@ const ReaderView: React.FC<{
               onGenerate={onGenerateAudio}
               onCancel={onCancelExport}
               totalSentences={activeDoc.totalSentences}
+              exportEngine={exportEngine}
+              onExportEngineChange={onExportEngineChange}
+              serverAvailable={serverAvailable}
+              fastTtsAvailable={fastTtsAvailable}
+              mlxGpuAvailable={mlxGpuAvailable}
             />
           </div>
 
@@ -2308,6 +2476,11 @@ const ReaderView: React.FC<{
             onGenerate={onGenerateAudio}
             onCancel={onCancelExport}
             totalSentences={activeDoc.totalSentences}
+            exportEngine={exportEngine}
+            onExportEngineChange={onExportEngineChange}
+            serverAvailable={serverAvailable}
+            fastTtsAvailable={fastTtsAvailable}
+            mlxGpuAvailable={mlxGpuAvailable}
           />
 
           {/* Desktop reader: active + queued jobs visible alongside the
@@ -2510,7 +2683,20 @@ const SettingsView: React.FC<{
   lanUrl?: string | null;
   storedMb: number;
   hasTerminalJobs: boolean;
-}> = ({ settings, onChange, modelStatus, modelProgress, onDeleteModel, lanUrl, storedMb, hasTerminalJobs }) => {
+  fastTtsAvailable: boolean;
+  mlxGpuAvailable: boolean;
+}> = ({
+  settings,
+  onChange,
+  modelStatus,
+  modelProgress,
+  onDeleteModel,
+  lanUrl,
+  storedMb,
+  hasTerminalJobs,
+  fastTtsAvailable,
+  mlxGpuAvailable,
+}) => {
   const [confirmDelete, setConfirmDelete] = React.useState(false);
   const statusLabel: Record<ModelStatus, string> = {
     idle:         'Not downloaded',
@@ -2612,7 +2798,7 @@ const SettingsView: React.FC<{
               Auto-download format
             </div>
             <div className="flex bg-surface-container-lowest rounded-full p-1">
-              {(['wav', 'mp3'] as const).map(fmt => (
+              {(['mp3', 'wav'] as const).map(fmt => (
                 <button
                   key={fmt}
                   onClick={() => onChange({ preferredFormat: fmt })}
@@ -2622,11 +2808,37 @@ const SettingsView: React.FC<{
                       : 'text-on-surface-variant hover:text-on-surface'
                   }`}
                 >
-                  {fmt === 'wav' ? 'WAV (lossless)' : 'MP3 (10× smaller)'}
+                  {fmt === 'wav' ? 'WAV (lossless)' : 'MP3 (10× smaller, fast)'}
                 </button>
               ))}
             </div>
           </div>
+
+          {fastTtsAvailable && (
+            <div>
+              <div className="text-[10px] tracking-widest uppercase font-label text-on-surface-variant mb-2">
+                Full-book export engine
+              </div>
+              <div className="flex bg-surface-container-lowest rounded-full p-1">
+                {([
+                  { id: 'kokoro' as const, label: mlxGpuAvailable ? 'Kokoro (GPU + CPU)' : 'Kokoro (Neural)' },
+                  { id: 'fast' as const, label: 'macOS Fast' },
+                ]).map(opt => (
+                  <button
+                    key={opt.id}
+                    onClick={() => onChange({ exportEngine: opt.id })}
+                    className={`flex-1 py-1.5 rounded-full font-label text-xs transition-colors ${
+                      (opt.id === 'fast' ? settings.exportEngine === 'fast' : settings.exportEngine !== 'fast')
+                        ? 'bg-secondary text-on-secondary font-semibold'
+                        : 'text-on-surface-variant hover:text-on-surface'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
         </div>
       </section>
 
