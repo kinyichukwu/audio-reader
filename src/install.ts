@@ -64,7 +64,7 @@ const detectStandalone = (): boolean => {
   // Standard — both iOS 16.4+ and Android
   if (window.matchMedia('(display-mode: standalone)').matches) return true;
   // Legacy iOS
-  if ((navigator as any).standalone === true) return true;
+  if ((navigator as Navigator & { standalone?: boolean }).standalone === true) return true;
   return false;
 };
 

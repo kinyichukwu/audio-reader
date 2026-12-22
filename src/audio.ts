@@ -437,6 +437,15 @@ export function encodeMp3Stream(
  * Uses File System Access API (WritableStream) where available for true
  * streaming, or falls back to collecting chunks into a Blob for older browsers.
  */
+interface SaveFilePickerCapableWindow extends Window {
+  showSaveFilePicker(options?: {
+    suggestedName?: string;
+    types?: Array<{ description: string; accept: Record<string, string[]> }>;
+  }): Promise<{
+    createWritable(): Promise<WritableStream<Uint8Array>>;
+  }>;
+}
+
 export async function streamDownload(
   filename: string,
   stream: ReadableStream<Uint8Array>
@@ -444,7 +453,7 @@ export async function streamDownload(
   // If File System Access API is available and we are in a secure context
   if ('showSaveFilePicker' in window && window.isSecureContext) {
     try {
-      const handle = await (window as any).showSaveFilePicker({
+      const handle = await (window as unknown as SaveFilePickerCapableWindow).showSaveFilePicker({
         suggestedName: filename,
         types: [{
           description: 'Audio File',

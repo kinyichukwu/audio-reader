@@ -92,7 +92,7 @@ if (typeof window !== 'undefined' && typeof window.fetch === 'function') {
     } catch {
       /* fall through to original fetch */
     }
-    return originalFetch(input as any, init);
+    return originalFetch(input, init);
   }) as typeof fetch;
 }
 
@@ -416,7 +416,13 @@ export class TTSEngine {
         const tts = await KokoroTTS.from_pretrained(MODEL_ID, {
           dtype: DEFAULT_DTYPE,
           device: detectDevice(),
-          progress_callback: (p: any) => {
+          progress_callback: (p: {
+            status?: string;
+            loaded?: number;
+            total?: number;
+            file?: string;
+            name?: string;
+          }) => {
             // transformers.js progress callback shape varies by event.
             // We only care about file-download progress here.
             if (p?.status === 'progress' && typeof p.loaded === 'number') {
@@ -490,8 +496,9 @@ export class TTSEngine {
     if (!this.tts) {
       throw new Error('TTS engine is not ready. Call loadModel() first.');
     }
+    type KokoroVoiceKey = Parameters<KokoroTTS['generate']>[1] extends { voice?: infer V } | undefined ? V : string;
     const raw = await this.tts.generate(text, {
-      voice: voice as any,
+      voice: voice as KokoroVoiceKey,
       speed: 1,
     });
     return raw.toBlob();
@@ -545,7 +552,11 @@ export class TTSEngine {
     if (!this.tts) {
       throw new Error('TTS engine is not ready. Call loadModel() first.');
     }
-    for await (const { text: sentence, audio } of this.tts.stream(text, { voice: voice as any, speed: 1 })) {
+    type KokoroStreamVoiceKey = Parameters<KokoroTTS['stream']>[1] extends { voice?: infer V } | undefined ? V : string;
+    for await (const { text: sentence, audio } of this.tts.stream(text, {
+      voice: voice as KokoroStreamVoiceKey,
+      speed: 1,
+    })) {
       if (onCancel?.()) break;
       yield { pcm: audio.audio, sampleRate: audio.sampling_rate, sentence };
     }

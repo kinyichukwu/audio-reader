@@ -81,7 +81,6 @@ describe('exportDocumentAudio mid-stream error handling', () => {
     engine.stream.mockReturnValue(
       (async function* () {
         throw new Error('immediate failure');
-        // eslint-disable-next-line no-unreachable
         yield chunk(1);
       })(),
     );

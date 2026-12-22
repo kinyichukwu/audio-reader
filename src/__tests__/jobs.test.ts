@@ -210,7 +210,7 @@ describe('jobs state machine', () => {
 
   /* 6. SSE progress event updates completedCount */
   it('progress SSE event updates completedCount', async () => {
-    const job = await createJobHelper();
+    await createJobHelper();
     const es = MockEventSource.instances[MockEventSource.instances.length - 1];
 
     // The progress handler calls fetchAndStorePcm which does a fetch for the PCM bytes

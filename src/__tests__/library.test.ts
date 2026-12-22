@@ -33,7 +33,7 @@ function makeDoc(overrides: Partial<import('../library').DocumentRecord> = {}): 
 beforeEach(async () => {
   // Give each test a completely fresh in-memory IndexedDB instance so that
   // records from one test cannot bleed into another.
-  (globalThis as any).indexedDB = new IDBFactory();
+  vi.stubGlobal('indexedDB', new IDBFactory());
   vi.resetModules();
   lib = await import('../library') as LibraryModule;
 });

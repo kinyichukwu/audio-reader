@@ -52,10 +52,10 @@ import {
   encodeWavStream,
   encodeMp3Stream,
   streamDownload,
-  downloadBlob,
   filenameFromPdfName,
 } from './audio';
 import { apiUrl, isJsonResponse } from './api';
+import { createIdbClient, idbDeleteRange, idbReq } from './idb';
 
 /* ------------------------------------------------------------------ */
 /* Types                                                               */
@@ -125,102 +125,53 @@ const STORE_PCM = 'pcm';
 /* IndexedDB primitives                                                 */
 /* ------------------------------------------------------------------ */
 
-let dbPromise: Promise<IDBDatabase> | null = null;
-
-function openDB(): Promise<IDBDatabase> {
-  if (dbPromise) return dbPromise;
-  dbPromise = new Promise((resolve, reject) => {
-    const req = indexedDB.open(DB_NAME, DB_VERSION);
-    req.onupgradeneeded = () => {
-      const db = req.result;
-      if (!db.objectStoreNames.contains(STORE_JOBS)) {
-        db.createObjectStore(STORE_JOBS, { keyPath: 'id' });
-      }
-      if (!db.objectStoreNames.contains(STORE_PCM)) {
-        // Composite key so we can .get([jobId, idx]) and range-delete a job.
-        db.createObjectStore(STORE_PCM, { keyPath: ['jobId', 'idx'] });
-      }
-    };
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error);
-  });
-  return dbPromise;
-}
-
-function idbTx<T>(
-  stores: string | string[],
-  mode: IDBTransactionMode,
-  fn: (tx: IDBTransaction) => Promise<T> | T,
-): Promise<T> {
-  return openDB().then((db) => new Promise<T>((resolve, reject) => {
-    const tx = db.transaction(stores, mode);
-    let result: T;
-    tx.oncomplete = () => resolve(result);
-    tx.onerror = () => reject(tx.error);
-    tx.onabort = () => reject(tx.error);
-    Promise.resolve(fn(tx)).then((r) => { result = r as T; }).catch(reject);
-  }));
-}
-
-function req<T>(r: IDBRequest<T>): Promise<T> {
-  return new Promise((resolve, reject) => {
-    r.onsuccess = () => resolve(r.result);
-    r.onerror = () => reject(r.error);
-  });
-}
+const db = createIdbClient(DB_NAME, DB_VERSION, (database) => {
+  if (!database.objectStoreNames.contains(STORE_JOBS)) {
+    database.createObjectStore(STORE_JOBS, { keyPath: 'id' });
+  }
+  if (!database.objectStoreNames.contains(STORE_PCM)) {
+    // Composite key so we can .get([jobId, idx]) and range-delete a job.
+    database.createObjectStore(STORE_PCM, { keyPath: ['jobId', 'idx'] });
+  }
+});
 
 async function putJob(job: JobRecord): Promise<void> {
-  await idbTx(STORE_JOBS, 'readwrite', (tx) => {
+  await db.tx(STORE_JOBS, 'readwrite', (tx) => {
     tx.objectStore(STORE_JOBS).put(job);
   });
 }
 
-async function getJob(id: string): Promise<JobRecord | undefined> {
-  return idbTx(STORE_JOBS, 'readonly', (tx) =>
-    req<JobRecord | undefined>(tx.objectStore(STORE_JOBS).get(id) as any),
-  );
-}
-
 async function allJobs(): Promise<JobRecord[]> {
-  return idbTx(STORE_JOBS, 'readonly', (tx) =>
-    req<JobRecord[]>(tx.objectStore(STORE_JOBS).getAll() as any),
+  return db.tx(STORE_JOBS, 'readonly', (tx) =>
+    idbReq<JobRecord[]>(tx.objectStore(STORE_JOBS).getAll() as IDBRequest<JobRecord[]>),
   );
 }
 
 async function deleteJobRecord(id: string): Promise<void> {
-  await idbTx([STORE_JOBS, STORE_PCM], 'readwrite', async (tx) => {
+  await db.tx([STORE_JOBS, STORE_PCM], 'readwrite', async (tx) => {
     tx.objectStore(STORE_JOBS).delete(id);
-    // Delete every PCM row belonging to this job.
-    const pcm = tx.objectStore(STORE_PCM);
     const range = IDBKeyRange.bound([id, -Infinity], [id, Infinity]);
-    await new Promise<void>((resolve, reject) => {
-      const cur = pcm.openCursor(range);
-      cur.onsuccess = () => {
-        const c = cur.result;
-        if (!c) { resolve(); return; }
-        c.delete();
-        c.continue();
-      };
-      cur.onerror = () => reject(cur.error);
-    });
+    await idbDeleteRange(tx.objectStore(STORE_PCM), range);
   });
 }
 
 async function putPcm(jobId: string, idx: number, pcm: ArrayBuffer): Promise<void> {
-  await idbTx(STORE_PCM, 'readwrite', (tx) => {
+  await db.tx(STORE_PCM, 'readwrite', (tx) => {
     tx.objectStore(STORE_PCM).put({ jobId, idx, pcm });
   });
 }
 
 async function hasPcm(jobId: string, idx: number): Promise<boolean> {
-  const hit = await idbTx(STORE_PCM, 'readonly', (tx) =>
-    req(tx.objectStore(STORE_PCM).getKey([jobId, idx]) as any),
+  const hit = await db.tx(STORE_PCM, 'readonly', (tx) =>
+    idbReq<IDBValidKey | undefined>(
+      tx.objectStore(STORE_PCM).getKey([jobId, idx]) as IDBRequest<IDBValidKey | undefined>,
+    ),
   );
   return !!hit;
 }
 
 async function getPcmAt(jobId: string, idx: number): Promise<Float32Array | null> {
-  return idbTx(STORE_PCM, 'readonly', (tx) =>
+  return db.tx(STORE_PCM, 'readonly', (tx) =>
     new Promise<Float32Array | null>((resolve, reject) => {
       const r = tx.objectStore(STORE_PCM).get([jobId, idx]);
       r.onsuccess = () => {
@@ -236,7 +187,7 @@ async function getPcmAt(jobId: string, idx: number): Promise<Float32Array | null
 }
 
 async function getAllPcm(jobId: string): Promise<Float32Array[]> {
-  return idbTx(STORE_PCM, 'readonly', (tx) => {
+  return db.tx(STORE_PCM, 'readonly', (tx) => {
     const store = tx.objectStore(STORE_PCM);
     return new Promise<Float32Array[]>((resolve, reject) => {
       const range = IDBKeyRange.bound([jobId, -Infinity], [jobId, Infinity]);
@@ -506,9 +457,9 @@ function openEventStream(job: JobRecord): void {
     }
   };
 
-  es.addEventListener('snapshot', onSnapshot as any);
-  es.addEventListener('progress', onProgress as any);
-  es.addEventListener('done', onDone as any);
+  es.addEventListener('snapshot', (ev) => { void onSnapshot(ev as MessageEvent); });
+  es.addEventListener('progress', (ev) => { void onProgress(ev as MessageEvent); });
+  es.addEventListener('done', (ev) => { void onDone(ev as MessageEvent); });
 
   es.onerror = () => {
     // EventSource auto-reconnects unless we close it. If the job has
@@ -786,18 +737,9 @@ export async function resumeJob(id: string): Promise<void> {
     // Re-create server-side from stored text. Server issues a new jobId.
     // Existing PCM in IDB is discarded because we don't trust cross-run
     // style-embedding continuity.
-    await idbTx(STORE_PCM, 'readwrite', async (tx) => {
+    await db.tx(STORE_PCM, 'readwrite', async (tx) => {
       const range = IDBKeyRange.bound([id, -Infinity], [id, Infinity]);
-      await new Promise<void>((resolve, reject) => {
-        const cur = tx.objectStore(STORE_PCM).openCursor(range);
-        cur.onsuccess = () => {
-          const c = cur.result;
-          if (!c) { resolve(); return; }
-          c.delete();
-          c.continue();
-        };
-        cur.onerror = () => reject(cur.error);
-      });
+      await idbDeleteRange(tx.objectStore(STORE_PCM), range);
     });
     let restartText = job.text;
     if (!restartText) {
@@ -960,7 +902,7 @@ export async function assembleWav(id: string, sentenceGapMs = 150): Promise<Blob
 
 /** Count of PCM rows stored for a job — used by UI to show "audio on disk". */
 export async function storedPcmCount(id: string): Promise<number> {
-  return idbTx(STORE_PCM, 'readonly', (tx) => new Promise<number>((resolve, reject) => {
+  return db.tx(STORE_PCM, 'readonly', (tx) => new Promise<number>((resolve, reject) => {
     const range = IDBKeyRange.bound([id, -Infinity], [id, Infinity]);
     const r = tx.objectStore(STORE_PCM).count(range);
     r.onsuccess = () => resolve(r.result);
@@ -970,7 +912,7 @@ export async function storedPcmCount(id: string): Promise<number> {
 
 /** Approximate stored audio size in bytes across all jobs. */
 export async function totalStoredBytes(): Promise<number> {
-  return idbTx(STORE_PCM, 'readonly', (tx) =>
+  return db.tx(STORE_PCM, 'readonly', (tx) =>
     new Promise<number>((resolve, reject) => {
       const store = tx.objectStore(STORE_PCM);
       let total = 0;
@@ -1005,6 +947,19 @@ export async function clearTerminalJobs(): Promise<void> {
  * Requires the File System Access API (Chrome / Edge). Throws a descriptive
  * error on unsupported browsers.
  */
+interface SaveFilePickerWindow extends Window {
+  showSaveFilePicker(options?: {
+    suggestedName?: string;
+    types?: Array<{ description: string; accept: Record<string, string[]> }>;
+  }): Promise<{
+    createWritable(): Promise<{
+      write(data: Uint8Array): Promise<void>;
+      seek(position: number): Promise<void>;
+      close(): Promise<void>;
+    }>;
+  }>;
+}
+
 export async function streamJobLive(id: string): Promise<void> {
   const job = cache.get(id);
   if (!job) throw new Error('job not found');
@@ -1018,7 +973,7 @@ export async function streamJobLive(id: string): Promise<void> {
 
   // Must call showSaveFilePicker synchronously before any await so it stays
   // within the user-gesture window; the picker will be blocked otherwise.
-  const handle = await (window as any).showSaveFilePicker({
+  const handle = await (window as unknown as SaveFilePickerWindow).showSaveFilePicker({
     suggestedName: filename,
     types: [{ description: 'WAV Audio', accept: { 'audio/wav': ['.wav'] } }],
   });

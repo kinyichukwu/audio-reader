@@ -112,7 +112,7 @@ beforeEach(async () => {
   ttsModule = (await import('../tts')) as TTSModule;
 
   // Belt-and-suspenders: clear any lingering singleton
-  (ttsModule.TTSEngine as any)._instance = null;
+  ttsModule.TTSEngine.getInstance().reset();
 });
 
 afterEach(() => {
