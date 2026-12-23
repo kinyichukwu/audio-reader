@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import os from 'node:os';
 import { afterEach, beforeEach, describe, it, expect, vi } from 'vitest';
 import { createAnnotationsRouter } from './annotations-router.js';
+import { float32ToInt16Buffer, int16BufferToFloat32 } from './fast-tts.js';
 import { createIngestRouter } from './ingest-router.js';
 import { createJobsService } from './jobs-service.js';
 import { createPodcastRouter } from './podcast-router.js';
@@ -387,5 +388,73 @@ describe('server Express routes integration', () => {
     );
     expect(badRangeRes.status).toBe(416);
     expect(badRangeRes.headers.get('content-range')).toBe(`bytes */${totalLength}`);
+  });
+
+  it('fast-tts float32ToInt16Buffer and int16BufferToFloat32 round-trip accurately with clamping', () => {
+    const input = new Float32Array([-1.5, -1, -0.5, 0, 0.5, 1, 1.5]);
+    const int16Buf = float32ToInt16Buffer(input);
+    expect(int16Buf.byteLength).toBe(input.length * 2);
+
+    const restored = int16BufferToFloat32(int16Buf);
+    expect(restored[0]).toBeCloseTo(-1, 3);
+    expect(restored[1]).toBeCloseTo(-1, 3);
+    expect(restored[2]).toBeCloseTo(-0.5, 3);
+    expect(restored[3]).toBeCloseTo(0, 3);
+    expect(restored[4]).toBeCloseTo(0.5, 3);
+    expect(restored[5]).toBeCloseTo(1, 3);
+    expect(restored[6]).toBeCloseTo(1, 3);
+
+    // Unaligned slice fallback path
+    const padded = Buffer.alloc(int16Buf.byteLength + 1);
+    int16Buf.copy(padded, 1);
+    const unaligned = padded.subarray(1);
+    expect(Array.from(int16BufferToFloat32(unaligned))).toEqual(Array.from(restored));
+  });
+
+  it('GET /api/podcast.xml does not hang on a slow/pending mp3Promise', async () => {
+    const jobsService = createJobsService({
+      pool: { isKokoroReady: () => true, submit: vi.fn() },
+      store,
+      getCapabilities: () => ({ fastTts: false, ffmpeg: true, ffmpegPath: '/usr/bin/ffmpeg', macVoices: [] }),
+      fastWorkers: 2,
+      jobChunkChars: 500,
+    });
+    jobsService.jobs.set('job-slow-mp3', {
+      id: 'job-slow-mp3',
+      engine: 'kokoro',
+      voice: 'af_heart',
+      title: 'Long Encoding Book',
+      status: 'done',
+      completed: 10,
+      totalAudioSec: 100,
+      createdAt: 1000,
+      finishedAt: 2000,
+      chunks: [],
+      mp3Path: null,
+      // Never resolves — RSS must return promptly using the 150ms race timeout.
+      mp3Promise: new Promise(() => {}),
+    });
+
+    const app = express();
+    app.use(
+      '/api/podcast.xml',
+      createPodcastRouter({
+        jobsService,
+        getCapabilities: () => ({ fastTts: false, ffmpeg: true }),
+      }),
+    );
+    const started = await listenApp(app);
+    server = started.srv;
+    baseUrl = started.url;
+
+    const t0 = Date.now();
+    const res = await fetch(`${baseUrl}/api/podcast.xml`);
+    const elapsedMs = Date.now() - t0;
+
+    expect(res.status).toBe(200);
+    expect(elapsedMs).toBeLessThan(1000);
+    const xml = await res.text();
+    expect(xml).toContain('Long Encoding Book');
+    expect(xml).toContain('format=mp3&amp;inline=1');
   });
 });

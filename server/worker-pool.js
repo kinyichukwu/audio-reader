@@ -2,11 +2,12 @@
  * server/worker-pool.js — Hybrid Kokoro TTS worker pool.
  *
  * Manages:
+ *   • Optional Apple Silicon Metal GPU worker (server/mlx-worker.py) with a
+ *     3-stage CPU/GPU/I/O pipeline (keeps up to `mlxInflight` requests queued
+ *     so chunk N+1 phonemizes while chunk N renders on Metal GPU).
  *   • N forked Node CPU ONNX workers (child_process.fork with V8 structured
  *     clone IPC — avoids ORT's worker_threads HandleScope crash and cluster's
  *     macOS socket-passing mutex abort).
- *   • Optional Apple Silicon Metal GPU worker (server/mlx-worker.py) when
- *     server/.venv/bin/python is installed, preferred for disk-backed bulk jobs.
  *   • Separate priority (interactive /api/generate & /api/stream) and bulk
  *     (background /api/jobs) queues with owner-based cancellation.
  */
@@ -15,43 +16,69 @@ import { fork, spawn } from 'node:child_process';
 import { access } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { createInterface } from 'node:readline';
-import { FAST_SAMPLE_RATE } from './fast-tts.js';
+import { FAST_SAMPLE_RATE, int16BufferToFloat32 } from './fast-tts.js';
 import { SERVER_DIR } from './config.js';
 import { clampSpeed } from './text.js';
 
-export function createWorkerPool({ workerCount, dtype, ortThreads, disableMlx = false }) {
+const MAX_MLX_RESPAWNS = 3;
+
+export function createWorkerPool({
+  workerCount,
+  dtype,
+  ortThreads,
+  disableMlx = false,
+  mlxInflight = 2,
+}) {
+  const maxMlxInflight = Math.max(1, Number(mlxInflight) || 2);
   const workers = [];
   const idle = [];
   let mlxWorker = null;
+  let mlxRespawnAttempts = 0;
   const priorityQueue = [];
   const bulkQueue = [];
   let nextTaskId = 1;
 
   function drainQueue() {
-    // Prefer Metal GPU MLX worker for disk-backed bulk tasks when idle.
-    if (mlxWorker && mlxWorker.ready && !mlxWorker.busy && bulkQueue.length) {
-      const idx = bulkQueue.findIndex((j) => Boolean(j.outPath));
-      if (idx >= 0) {
-        const [job] = bulkQueue.splice(idx, 1);
-        mlxWorker.busy = true;
-        mlxWorker.pending = { id: job.id, resolve: job.resolve, reject: job.reject };
-        mlxWorker.child.stdin.write(
-          JSON.stringify({
-            id: job.id,
-            text: job.text,
-            voice: job.voice,
-            speed: job.speed,
-            outPath: job.outPath,
-          }) + '\n',
-        );
+    // Prefer Metal GPU MLX worker for BOTH interactive priority tasks
+    // (low-latency live reading) and disk-backed bulk jobs, keeping up to
+    // `maxMlxInflight` tasks in flight to feed the 3-stage pipeline.
+    while (
+      mlxWorker &&
+      mlxWorker.ready &&
+      mlxWorker.pending.size < maxMlxInflight &&
+      (priorityQueue.length || bulkQueue.length)
+    ) {
+      let job = null;
+      if (priorityQueue.length) {
+        job = priorityQueue.shift();
+      } else {
+        const idx = bulkQueue.findIndex((j) => Boolean(j.outPath));
+        if (idx >= 0) [job] = bulkQueue.splice(idx, 1);
       }
+      if (!job) break;
+      mlxWorker.pending.set(job.id, { resolve: job.resolve, reject: job.reject });
+      mlxWorker.child.stdin.write(
+        JSON.stringify({
+          id: job.id,
+          text: job.text,
+          voice: job.voice,
+          speed: job.speed,
+          outPath: job.outPath || null,
+        }) + '\n',
+      );
     }
 
     while (idle.length && (priorityQueue.length || bulkQueue.length)) {
       const slot = idle.shift();
       const job = priorityQueue.length ? priorityQueue.shift() : bulkQueue.shift();
       slot.pending = { id: job.id, resolve: job.resolve, reject: job.reject };
-      slot.child.send({ id: job.id, text: job.text, voice: job.voice, speed: job.speed });
+      slot.child.send({
+        id: job.id,
+        text: job.text,
+        voice: job.voice,
+        speed: job.speed,
+        outPath: job.outPath || null,
+      });
     }
   }
 
@@ -70,7 +97,7 @@ export function createWorkerPool({ workerCount, dtype, ortThreads, disableMlx = 
       stdio: ['pipe', 'pipe', 'inherit'],
       env: { ...process.env },
     });
-    const state = { child, ready: false, busy: false, pending: null };
+    const state = { child, ready: false, pending: new Map() };
     mlxWorker = state;
 
     const rl = createInterface({ input: child.stdout });
@@ -83,22 +110,33 @@ export function createWorkerPool({ workerCount, dtype, ortThreads, disableMlx = 
       }
       if (msg.type === 'ready') {
         state.ready = true;
-        state.busy = false;
-        console.log(`[server] MLX Metal GPU Kokoro worker ${msg.pid} ready`);
+        mlxRespawnAttempts = 0;
+        console.log(
+          `[server] MLX Metal GPU Kokoro worker ${msg.pid} ready (inflight=${maxMlxInflight})`,
+        );
         drainQueue();
         return;
       }
-      const pending = state.pending;
-      if (!pending || pending.id !== msg.id) return;
-      state.pending = null;
-      state.busy = false;
+      const pending = state.pending.get(msg.id);
+      if (!pending) return;
+      state.pending.delete(msg.id);
       if (msg.ok) {
-        pending.resolve({
-          writtenToDisk: true,
-          sampleRate: msg.sampleRate || FAST_SAMPLE_RATE,
-          dataBytes: msg.dataBytes,
-          durationSec: msg.durationSec,
-        });
+        if (msg.writtenToDisk) {
+          pending.resolve({
+            writtenToDisk: true,
+            sampleRate: msg.sampleRate || FAST_SAMPLE_RATE,
+            dataBytes: msg.dataBytes,
+            durationSec: msg.durationSec,
+          });
+        } else {
+          const pcmInt16 = Buffer.from(msg.pcmInt16B64 || '', 'base64');
+          pending.resolve({
+            writtenToDisk: false,
+            pcmInt16,
+            pcm: int16BufferToFloat32(pcmInt16),
+            sampleRate: msg.sampleRate || FAST_SAMPLE_RATE,
+          });
+        }
       } else {
         pending.reject(new Error(msg.error || 'mlx inference failed'));
       }
@@ -106,12 +144,21 @@ export function createWorkerPool({ workerCount, dtype, ortThreads, disableMlx = 
     });
 
     child.on('exit', (code, signal) => {
-      if (state.pending) {
-        state.pending.reject(new Error(`mlx worker exited (code=${code}, signal=${signal})`));
-        state.pending = null;
+      for (const pending of state.pending.values()) {
+        pending.reject(new Error(`mlx worker exited (code=${code}, signal=${signal})`));
       }
+      state.pending.clear();
       if (mlxWorker === state) mlxWorker = null;
       console.warn(`[server] MLX worker exited code=${code} signal=${signal}`);
+      if (!disableMlx && mlxRespawnAttempts < MAX_MLX_RESPAWNS) {
+        mlxRespawnAttempts += 1;
+        const delayMs = mlxRespawnAttempts * 1500;
+        setTimeout(() => {
+          maybeSpawnMlxWorker().catch((err) =>
+            console.warn('[server] MLX worker respawn skipped:', err.message),
+          );
+        }, delayMs).unref?.();
+      }
     });
   }
 
@@ -139,8 +186,17 @@ export function createWorkerPool({ workerCount, dtype, ortThreads, disableMlx = 
       state.pending = null;
       idle.push(state);
       if (msg.ok) {
-        const pcm = msg.pcm instanceof Float32Array ? msg.pcm : Float32Array.from(msg.pcm);
-        pending.resolve({ pcm, sampleRate: msg.sampleRate });
+        if (msg.writtenToDisk) {
+          pending.resolve({
+            writtenToDisk: true,
+            sampleRate: msg.sampleRate || FAST_SAMPLE_RATE,
+            dataBytes: msg.dataBytes,
+            durationSec: msg.durationSec,
+          });
+        } else {
+          const pcm = msg.pcm instanceof Float32Array ? msg.pcm : Float32Array.from(msg.pcm);
+          pending.resolve({ pcm, sampleRate: msg.sampleRate });
+        }
       } else {
         pending.reject(new Error(msg.error || 'inference failed'));
       }

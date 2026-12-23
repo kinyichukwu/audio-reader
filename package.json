@@ -16,6 +16,7 @@
     "preview": "vite preview --host",
     "serve": "npm run build && vite preview --host",
     "serve:app": "npm run build && npm --prefix server start",
+    "bench": "node scripts/benchmark-tts.mjs",
     "postinstall": "npm --prefix server install --no-audit --no-fund"
   },
   "dependencies": {

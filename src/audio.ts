@@ -101,6 +101,44 @@ export function encodeWav(samples: Float32Array, sampleRate: number): Blob {
 }
 
 /**
+ * Wrap raw little-endian 16-bit mono PCM bytes directly in a 44-byte
+ * RIFF/WAVE Blob with zero per-sample conversion loop. Used by the Int16
+ * fast path on `/api/generate` (50% less Wi-Fi traffic on mobile).
+ */
+export function encodeWavFromInt16(int16Bytes: Uint8Array, sampleRate: number): Blob {
+  const numChannels = 1;
+  const bitsPerSample = 16;
+  const blockAlign = (numChannels * bitsPerSample) / 8;
+  const byteRate = sampleRate * blockAlign;
+  const dataBytes = int16Bytes.byteLength;
+  const header = new ArrayBuffer(44);
+  const view = new DataView(header);
+
+  let p = 0;
+  const writeStr = (s: string) => {
+    for (let i = 0; i < s.length; i++) view.setUint8(p++, s.charCodeAt(i));
+  };
+  const u32 = (v: number) => { view.setUint32(p, v, true); p += 4; };
+  const u16 = (v: number) => { view.setUint16(p, v, true); p += 2; };
+
+  writeStr('RIFF');
+  u32(36 + dataBytes);
+  writeStr('WAVE');
+  writeStr('fmt ');
+  u32(16);
+  u16(1);
+  u16(numChannels);
+  u32(sampleRate);
+  u32(byteRate);
+  u16(blockAlign);
+  u16(bitsPerSample);
+  writeStr('data');
+  u32(dataBytes);
+
+  return new Blob([header, int16Bytes as BlobPart], { type: 'audio/wav' });
+}
+
+/**
  * Inline Web Worker source — converts a Float32Array to Int16Array.
  * Runs inside a blob-URL worker so no extra build artefact is needed.
  */

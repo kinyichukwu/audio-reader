@@ -55,6 +55,7 @@ export function useAudioPlayback({
   const resumeAfterVoiceChangeRef = useRef(false);
 
   const audioCacheRef = useRef<Map<string, Blob | null>>(new Map());
+  const inflightRef = useRef<Map<string, Promise<Blob | null>>>(new Map());
   const decodedCacheRef = useRef<Map<string, AudioBuffer>>(new Map());
 
   const onProgressRef = useRef(onProgress);
@@ -73,6 +74,7 @@ export function useAudioPlayback({
 
   const clearCaches = useCallback(() => {
     audioCacheRef.current.clear();
+    inflightRef.current.clear();
     decodedCacheRef.current.clear();
   }, []);
 
@@ -218,22 +220,49 @@ export function useAudioPlayback({
     [getPlayer],
   );
 
+  const getOrFetchAudioBlob = useCallback(
+    (key: string, text: string, genId: number): Promise<Blob | null> => {
+      const cached = audioCacheRef.current.get(key);
+      if (cached) return Promise.resolve(cached);
+
+      const inflight = inflightRef.current.get(key);
+      if (inflight) return inflight;
+
+      const promise = fetchAudioBlob(text)
+        .then((blob) => {
+          if (activeGenerationId.current === genId && blob) {
+            cacheAudioBlob(key, blob);
+          }
+          return blob;
+        })
+        .finally(() => {
+          if (inflightRef.current.get(key) === promise) {
+            inflightRef.current.delete(key);
+          }
+        });
+
+      inflightRef.current.set(key, promise);
+      return promise;
+    },
+    [fetchAudioBlob, cacheAudioBlob],
+  );
+
   const preloadSentences = useCallback(
     (docId: string, startIndex: number, chunks: string[]) => {
+      const prefetchGenId = activeGenerationId.current;
       for (let i = startIndex; i <= startIndex + PRELOAD_AHEAD_COUNT && i < chunks.length; i++) {
         const k = cacheKey(docId, i);
-        if (!audioCacheRef.current.has(k)) {
-          audioCacheRef.current.set(k, null);
-          const prefetchGenId = activeGenerationId.current;
-          fetchAudioBlob(chunks[i]).then((blob) => {
-            if (activeGenerationId.current !== prefetchGenId) return;
-            if (blob) cacheAudioBlob(k, blob);
-            else audioCacheRef.current.delete(k);
-          });
-        }
+        if (audioCacheRef.current.get(k) || inflightRef.current.has(k)) continue;
+        const isImmediateNext = i === startIndex;
+        void getOrFetchAudioBlob(k, chunks[i], prefetchGenId).then((blob) => {
+          if (isImmediateNext && blob && activeGenerationId.current === prefetchGenId) {
+            // Eagerly decode sentence N+1 while sentence N plays for 0ms gap.
+            void getDecodedBuffer(k, blob);
+          }
+        });
       }
     },
-    [cacheKey, fetchAudioBlob, cacheAudioBlob],
+    [cacheKey, getOrFetchAudioBlob, getDecodedBuffer],
   );
 
   const playSentence = useCallback(
@@ -246,12 +275,7 @@ export function useAudioPlayback({
       setLoading(true);
 
       const key = cacheKey(docId, index);
-      let blob = audioCacheRef.current.get(key) ?? null;
-      if (!blob) {
-        blob = await fetchAudioBlob(chunks[index]);
-        if (genId !== activeGenerationId.current) return;
-        if (blob) cacheAudioBlob(key, blob);
-      }
+      const blob = await getOrFetchAudioBlob(key, chunks[index], genId);
       if (genId !== activeGenerationId.current) return;
       if (!blob) {
         haltPlayback();
@@ -278,7 +302,7 @@ export function useAudioPlayback({
       preloadSentences(docId, index + 1, chunks);
       onProgressRef.current(docId, index);
     },
-    [cacheKey, haltPlayback, fetchAudioBlob, cacheAudioBlob, getDecodedBuffer, getPlayer, preloadSentences],
+    [cacheKey, haltPlayback, getOrFetchAudioBlob, getDecodedBuffer, getPlayer, preloadSentences],
   );
 
   const playDocumentFromIndex = useCallback(

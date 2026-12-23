@@ -46,6 +46,7 @@ vi.mock('@huggingface/transformers', () => ({
 vi.mock('../audio', () => ({
   encodeWav: vi.fn().mockReturnValue(new Blob()),
   encodeWavBlob: vi.fn().mockReturnValue(new Blob()),
+  encodeWavFromInt16: vi.fn().mockReturnValue(new Blob(['int16-wav'], { type: 'audio/wav' })),
 }));
 
 /* ------------------------------------------------------------------ */
@@ -115,6 +116,7 @@ beforeEach(async () => {
   vi.doMock('../audio', () => ({
     encodeWav: vi.fn().mockReturnValue(new Blob()),
     encodeWavBlob: vi.fn().mockReturnValue(new Blob()),
+    encodeWavFromInt16: vi.fn().mockReturnValue(new Blob(['int16-wav'], { type: 'audio/wav' })),
   }));
 
   // Default fetch stub: server unavailable (so tests that need availability
@@ -339,6 +341,7 @@ describe('TTSEngine backend mode', () => {
       text: 'Server speed test.',
       voice: 'af_bella',
       speed: 1.5,
+      format: 'int16',
     });
 
     for await (const _chunk of engine.stream('Server stream.', 'bm_fable', undefined, 2.0)) {
@@ -400,5 +403,104 @@ describe('TTSEngine backend mode', () => {
     await player.play(fakeBuffer);
     expect(createdSources).toHaveLength(1);
     expect(createdSources[0].playbackRate.value).toBe(1);
+  });
+
+  /* 12. Server /api/generate uses Int16 fast path when X-PCM-Format: int16 */
+  it('uses encodeWavFromInt16 when server responds with X-PCM-Format: int16', async () => {
+    const audioMod = await import('../audio');
+    const pcmInt16 = new Int16Array([0, 1234, -1234]);
+    const fetchMock = vi.fn().mockImplementation(async (url: unknown) => {
+      if (String(url).includes('/api/health')) return makeHealthOk();
+      return new Response(pcmInt16.buffer, {
+        status: 200,
+        headers: {
+          'Content-Type': 'application/octet-stream',
+          'X-Sample-Rate': '24000',
+          'X-PCM-Format': 'int16',
+        },
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const engine = ttsModule.TTSEngine.getInstance();
+    await engine.loadModel();
+    const blob = await engine.generate('Hello int16', 'af_heart', 1.25);
+
+    expect(blob).toBeInstanceOf(Blob);
+    const generateCall = fetchMock.mock.calls.find(([u]) => String(u).includes('/api/generate'));
+    expect(JSON.parse((generateCall![1] as RequestInit).body as string)).toEqual({
+      text: 'Hello int16',
+      voice: 'af_heart',
+      speed: 1.25,
+      format: 'int16',
+    });
+    expect(audioMod.encodeWavFromInt16).toHaveBeenCalledTimes(1);
+    expect(audioMod.encodeWav).not.toHaveBeenCalled();
+  });
+
+  /* 13. Server /api/generate falls back to Float32 when header is absent */
+  it('falls back to Float32 encodeWav when server omits X-PCM-Format header', async () => {
+    const audioMod = await import('../audio');
+    const pcmF32 = new Float32Array([0, 0.25, -0.25]);
+    const fetchMock = vi.fn().mockImplementation(async (url: unknown) => {
+      if (String(url).includes('/api/health')) return makeHealthOk();
+      return new Response(pcmF32.buffer, {
+        status: 200,
+        headers: { 'Content-Type': 'application/octet-stream', 'X-Sample-Rate': '24000' },
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const engine = ttsModule.TTSEngine.getInstance();
+    await engine.loadModel();
+    await engine.generate('Hello float32', 'af_heart', 1);
+
+    expect(audioMod.encodeWav).toHaveBeenCalledTimes(1);
+    expect(audioMod.encodeWavFromInt16).not.toHaveBeenCalled();
+  });
+
+  /* 14. O(N) chunk-queue parseStreamFrames handles multi-chunk split frames */
+  it('parses /api/stream frames split across arbitrary chunk boundaries', async () => {
+    const enc = new TextEncoder();
+    const sent = enc.encode('Split frame.');
+    const pcm = new Float32Array([0.25, -0.5, 0.75]);
+    const pcmBytes = new Uint8Array(pcm.buffer);
+
+    const frame = new Uint8Array(4 + 4 + sent.byteLength + 4 + pcmBytes.byteLength);
+    const dv = new DataView(frame.buffer);
+    let p = 0;
+    dv.setUint32(p, 24000, false); p += 4;
+    dv.setUint32(p, sent.byteLength, false); p += 4;
+    frame.set(sent, p); p += sent.byteLength;
+    dv.setUint32(p, pcmBytes.byteLength, false); p += 4;
+    frame.set(pcmBytes, p);
+
+    // Emit 3 bytes at a time so every header and payload straddles boundaries.
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (let i = 0; i < frame.byteLength; i += 3) {
+          controller.enqueue(frame.slice(i, Math.min(i + 3, frame.byteLength)));
+        }
+        controller.close();
+      },
+    });
+
+    const fetchMock = vi.fn().mockImplementation(async (url: unknown) => {
+      if (String(url).includes('/api/health')) return makeHealthOk();
+      return new Response(stream, { status: 200 });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const engine = ttsModule.TTSEngine.getInstance();
+    await engine.loadModel();
+    const out: Array<{ pcm: Float32Array; sampleRate: number; sentence: string }> = [];
+    for await (const chunk of engine.stream('Split frame.', 'af_heart', undefined, 1)) {
+      out.push(chunk);
+    }
+
+    expect(out).toHaveLength(1);
+    expect(out[0].sampleRate).toBe(24000);
+    expect(out[0].sentence).toBe('Split frame.');
+    expect(Array.from(out[0].pcm)).toEqual([0.25, -0.5, 0.75]);
   });
 });

@@ -370,4 +370,38 @@ describe('server/store.js', () => {
     expect(finalMeta.completed).toBe(2);
     expect(finalMeta.finishedAt).toBe(7000);
   });
+
+  it('keeps in-memory library cache coherent across puts, progress updates, deletes, and reloads', async () => {
+    await store.putLibraryDoc({
+      id: 'cached-1',
+      name: 'First.pdf',
+      textChunks: ['A.', 'B.', 'C.'],
+      thumbnail: '',
+      lastReadIndex: 0,
+      totalSentences: 3,
+      addedAt: 1000,
+    });
+
+    // Populate cache and verify callers cannot mutate internal cached entries.
+    const firstList = await store.listLibrary();
+    expect(firstList.documents).toHaveLength(1);
+    firstList.documents[0].name = 'MUTATED';
+
+    const cachedDoc = await store.getLibraryDoc('cached-1');
+    expect(cachedDoc.name).toBe('First.pdf');
+
+    await store.updateLibraryProgress('cached-1', 2, 2000);
+    expect((await store.getLibraryDoc('cached-1')).lastReadIndex).toBe(2);
+
+    await store.deleteLibraryDoc('cached-1');
+    const afterDelete = await store.listLibrary();
+    expect(afterDelete.documents).toHaveLength(0);
+    expect(afterDelete.deletedIds).toEqual(['cached-1']);
+
+    // Fresh store instance sees identical persisted state.
+    const fresh = createStore(tmpDir);
+    const freshList = await fresh.listLibrary();
+    expect(freshList.documents).toHaveLength(0);
+    expect(freshList.deletedIds).toEqual(['cached-1']);
+  });
 });

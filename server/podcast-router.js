@@ -49,41 +49,50 @@ export function createPodcastRouter({ jobsService, getCapabilities, port = PORT 
         .filter((j) => j.status === 'done' && (j.completed || 0) > 0)
         .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
 
-      const itemsXml = [];
-      for (const job of doneJobs) {
-        if (!job.mp3Path && job.mp3Promise) {
-          await job.mp3Promise.catch(() => null);
-        }
-
-        const fmt = job.mp3Path || capabilities.ffmpeg ? 'mp3' : 'wav';
-        const mimeType = fmt === 'mp3' ? 'audio/mpeg' : 'audio/wav';
-        const enclosureUrl = `${baseUrl}/api/jobs/${encodeURIComponent(job.id)}/download?format=${fmt}&inline=1`;
-
-        let byteLength = 0;
-        if (fmt === 'mp3' && job.mp3Path) {
-          try {
-            const st = await stat(job.mp3Path);
-            byteLength = st.size;
-          } catch {
-            byteLength = 0;
+      const itemsXml = await Promise.all(
+        doneJobs.map(async (job) => {
+          if (!job.mp3Path && job.mp3Promise) {
+            // Do not hang RSS clients waiting on a multi-minute ffmpeg encode;
+            // wait briefly for nearly-done files and otherwise estimate length.
+            let timer;
+            await Promise.race([
+              job.mp3Promise.catch(() => null),
+              new Promise((resolve) => {
+                timer = setTimeout(() => resolve(null), 150);
+                timer.unref?.();
+              }),
+            ]);
+            clearTimeout(timer);
           }
-        } else if (fmt === 'wav') {
-          byteLength = computeExactWavLength(job, 150);
-        }
-        if (!byteLength) {
-          byteLength = Math.max(1024, Math.round((job.totalAudioSec || 1) * 12000));
-        }
 
-        const cleanTitle =
-          String(job.title || 'Untitled')
-            .replace(/\.(pdf|epub)$/i, '')
-            .trim() || 'Untitled';
-        const durationSec = Math.max(0, Math.round(job.totalAudioSec || 0));
-        const pubDate = new Date(job.finishedAt || job.createdAt || Date.now()).toUTCString();
-        const desc = `${cleanTitle} (${job.engine || 'kokoro'} · voice ${job.voice || 'af_heart'})`;
+          const fmt = job.mp3Path || capabilities.ffmpeg ? 'mp3' : 'wav';
+          const mimeType = fmt === 'mp3' ? 'audio/mpeg' : 'audio/wav';
+          const enclosureUrl = `${baseUrl}/api/jobs/${encodeURIComponent(job.id)}/download?format=${fmt}&inline=1`;
 
-        itemsXml.push(
-          [
+          let byteLength = 0;
+          if (fmt === 'mp3' && job.mp3Path) {
+            try {
+              const st = await stat(job.mp3Path);
+              byteLength = st.size;
+            } catch {
+              byteLength = 0;
+            }
+          } else if (fmt === 'wav') {
+            byteLength = computeExactWavLength(job, 150);
+          }
+          if (!byteLength) {
+            byteLength = Math.max(1024, Math.round((job.totalAudioSec || 1) * 12000));
+          }
+
+          const cleanTitle =
+            String(job.title || 'Untitled')
+              .replace(/\.(pdf|epub)$/i, '')
+              .trim() || 'Untitled';
+          const durationSec = Math.max(0, Math.round(job.totalAudioSec || 0));
+          const pubDate = new Date(job.finishedAt || job.createdAt || Date.now()).toUTCString();
+          const desc = `${cleanTitle} (${job.engine || 'kokoro'} · voice ${job.voice || 'af_heart'})`;
+
+          return [
             '    <item>',
             `      <title>${escapeXml(cleanTitle)}</title>`,
             `      <guid isPermaLink="false">${escapeXml(job.id)}</guid>`,
@@ -92,9 +101,9 @@ export function createPodcastRouter({ jobsService, getCapabilities, port = PORT 
             `      <enclosure url="${escapeXml(enclosureUrl)}" length="${byteLength}" type="${mimeType}" />`,
             `      <itunes:duration>${durationSec}</itunes:duration>`,
             '    </item>',
-          ].join('\n'),
-        );
-      }
+          ].join('\n');
+        }),
+      );
 
       const xml = [
         '<?xml version="1.0" encoding="UTF-8"?>',

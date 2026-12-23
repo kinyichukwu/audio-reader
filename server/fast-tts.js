@@ -188,10 +188,23 @@ export async function parseWavDataRange(wavPath) {
  * Synthesize one text chunk using macOS `/usr/bin/say` into a 24 kHz 16-bit
  * mono PCM WAV file on disk.
  */
-export async function synthesizeMacChunk(text, macVoice, outWavPath, signal) {
+export async function synthesizeMacChunk(text, macVoice, outWavPath, signal, speed = 1) {
   const txtPath = `${outWavPath}.txt`;
   const tmpWavPath = `${outWavPath}.tmp.wav`;
   await writeFile(txtPath, text, 'utf8');
+
+  const clampedSpeed = Math.max(0.5, Math.min(2.5, Number(speed) || 1));
+  const sayArgs = ['-v', macVoice];
+  if (Math.abs(clampedSpeed - 1) > 0.02) {
+    // macOS `say` default rate is ~180 WPM; scale linearly with user speed.
+    sayArgs.push('-r', String(Math.round(180 * clampedSpeed)));
+  }
+  sayArgs.push(
+    '--file-format=WAVE',
+    `--data-format=LEI16@${FAST_SAMPLE_RATE}`,
+    '-o', tmpWavPath,
+    '-f', txtPath,
+  );
 
   let renamed = false;
   try {
@@ -203,13 +216,7 @@ export async function synthesizeMacChunk(text, macVoice, outWavPath, signal) {
 
       const child = spawn(
         '/usr/bin/say',
-        [
-          '-v', macVoice,
-          '--file-format=WAVE',
-          `--data-format=LEI16@${FAST_SAMPLE_RATE}`,
-          '-o', tmpWavPath,
-          '-f', txtPath,
-        ],
+        sayArgs,
         { stdio: ['ignore', 'ignore', 'pipe'] },
       );
 
@@ -272,10 +279,23 @@ export function buildWavHeader(dataBytes, sampleRate = FAST_SAMPLE_RATE) {
   return header;
 }
 
+const IS_LITTLE_ENDIAN = os.endianness() === 'LE';
+
 /** Convert a Float32Array [-1, 1] into a 16-bit signed LE PCM Buffer. */
 export function float32ToInt16Buffer(float32) {
-  const buf = Buffer.allocUnsafe(float32.length * 2);
-  for (let i = 0; i < float32.length; i++) {
+  const len = float32.length;
+  if (IS_LITTLE_ENDIAN) {
+    const int16 = new Int16Array(len);
+    for (let i = 0; i < len; i++) {
+      let s = float32[i];
+      if (s > 1) s = 1;
+      else if (s < -1) s = -1;
+      int16[i] = s < 0 ? Math.round(s * 0x8000) : Math.round(s * 0x7fff);
+    }
+    return Buffer.from(int16.buffer, int16.byteOffset, int16.byteLength);
+  }
+  const buf = Buffer.allocUnsafe(len * 2);
+  for (let i = 0; i < len; i++) {
     let s = float32[i];
     if (s > 1) s = 1;
     else if (s < -1) s = -1;
@@ -288,8 +308,16 @@ export function float32ToInt16Buffer(float32) {
 export function int16BufferToFloat32(buf) {
   const count = Math.floor(buf.byteLength / 2);
   const out = new Float32Array(count);
+  const inv = 1 / 0x8000;
+  if (IS_LITTLE_ENDIAN && (buf.byteOffset & 1) === 0) {
+    const int16 = new Int16Array(buf.buffer, buf.byteOffset, count);
+    for (let i = 0; i < count; i++) {
+      out[i] = int16[i] * inv;
+    }
+    return out;
+  }
   for (let i = 0; i < count; i++) {
-    out[i] = buf.readInt16LE(i * 2) / 0x8000;
+    out[i] = buf.readInt16LE(i * 2) * inv;
   }
   return out;
 }

@@ -22,7 +22,7 @@
  * audio app.
  */
 import type { KokoroTTS } from 'kokoro-js';
-import { encodeWav as encodeWavBlob } from './audio';
+import { encodeWav as encodeWavBlob, encodeWavFromInt16 } from './audio';
 import { apiUrl, isJsonResponse } from './api';
 
 /* -------- fetch() interceptor for kokoro-js voice files --------
@@ -243,40 +243,67 @@ function getServerHealth(): Promise<ServerHealth | null> {
 }
 
 /**
- * Parse the /api/stream framed wire format. See server/index.js for
- * the layout: [u32 sampleRate][(u32 slen)(utf8)(u32 pcmlen)(f32le pcm)]…
+ * Parse the /api/stream framed wire format in O(N) total time using a chunk
+ * queue instead of reallocating and copying the entire buffer on every TCP
+ * chunk. Layout: [u32 sampleRate][(u32 slen)(utf8)(u32 pcmlen)(f32le pcm)]…
  */
 async function* parseStreamFrames(
   reader: ReadableStreamDefaultReader<Uint8Array>,
 ): AsyncGenerator<{ pcm: Float32Array; sampleRate: number; sentence: string }> {
-  let buf = new Uint8Array(0);
-  let sampleRate = 0;
+  const queue: Uint8Array[] = [];
+  let headIdx = 0;
+  let headOffset = 0;
+  let bufferedBytes = 0;
 
   const ensure = async (n: number): Promise<boolean> => {
-    while (buf.length < n) {
+    while (bufferedBytes < n) {
       const { value, done } = await reader.read();
       if (done) return false;
-      const merged = new Uint8Array(buf.length + value.length);
-      merged.set(buf, 0);
-      merged.set(value, buf.length);
-      buf = merged;
+      if (value && value.byteLength > 0) {
+        queue.push(value);
+        bufferedBytes += value.byteLength;
+      }
     }
     return true;
   };
+
   const take = (n: number): Uint8Array => {
-    const out = buf.slice(0, n);
-    buf = buf.slice(n);
+    const out = new Uint8Array(n);
+    let written = 0;
+    while (written < n) {
+      const head = queue[headIdx];
+      const avail = head.byteLength - headOffset;
+      const copyLen = Math.min(avail, n - written);
+      out.set(head.subarray(headOffset, headOffset + copyLen), written);
+      written += copyLen;
+      headOffset += copyLen;
+      if (headOffset >= head.byteLength) {
+        headIdx += 1;
+        headOffset = 0;
+        if (headIdx >= 32 && headIdx * 2 >= queue.length) {
+          queue.splice(0, headIdx);
+          headIdx = 0;
+        }
+      }
+    }
+    bufferedBytes -= n;
+    if (bufferedBytes === 0) {
+      queue.length = 0;
+      headIdx = 0;
+      headOffset = 0;
+    }
     return out;
   };
+
   const readU32 = async (): Promise<number | null> => {
     if (!(await ensure(4))) return null;
     const b = take(4);
-    return (b[0] << 24) | (b[1] << 16) | (b[2] << 8) | b[3];
+    return (((b[0] << 24) | (b[1] << 16) | (b[2] << 8) | b[3]) >>> 0);
   };
 
   const sr = await readU32();
   if (sr === null) return;
-  sampleRate = sr;
+  const sampleRate = sr;
 
   const decoder = new TextDecoder('utf-8');
   while (true) {
@@ -288,11 +315,13 @@ async function* parseStreamFrames(
     if (plen === null) return;
     if (!(await ensure(plen))) return;
     const pcmBytes = take(plen);
-    // Copy into a fresh aligned buffer — the slice() result may not be
-    // 4-byte-aligned for Float32Array.
-    const aligned = new ArrayBuffer(pcmBytes.byteLength);
-    new Uint8Array(aligned).set(pcmBytes);
-    yield { pcm: new Float32Array(aligned), sampleRate, sentence };
+    // `take()` allocates a fresh Uint8Array backed by its own 0-offset
+    // ArrayBuffer, so it is always 4-byte-aligned for Float32Array.
+    yield {
+      pcm: new Float32Array(pcmBytes.buffer, pcmBytes.byteOffset, pcmBytes.byteLength / 4),
+      sampleRate,
+      sentence,
+    };
   }
 }
 
@@ -496,17 +525,19 @@ export class TTSEngine {
     const resolvedSpeed = clampSpeed(speed);
 
     if (this.serverHealth) {
-      // Server returns raw Float32 PCM + sample rate header. Wrap in a
-      // minimal WAV container so the caller (preview playback) can hand
-      // it straight to an <audio> or AudioContext.decodeAudioData.
+      // Request Int16 LE PCM to cut Wi-Fi payload in half and skip per-sample
+      // JS conversion; gracefully fall back to Float32 for older servers/mocks.
       const res = await fetch(apiUrl('/api/generate'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ text, voice, speed: resolvedSpeed }),
+        body: JSON.stringify({ text, voice, speed: resolvedSpeed, format: 'int16' }),
       });
       if (!res.ok) throw new Error(`Server /api/generate failed: ${res.status}`);
       const sampleRate = parseInt(res.headers.get('X-Sample-Rate') || '24000', 10);
       const buf = await res.arrayBuffer();
+      if (res.headers.get('X-PCM-Format') === 'int16') {
+        return encodeWavFromInt16(new Uint8Array(buf), sampleRate);
+      }
       const pcm = new Float32Array(buf);
       return encodeWavBlob(pcm, sampleRate);
     }

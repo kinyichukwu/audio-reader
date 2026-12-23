@@ -18,6 +18,8 @@ import cors from 'cors';
 import { env } from '@huggingface/transformers';
 import { access } from 'node:fs/promises';
 import { join, sep } from 'node:path';
+import { promisify } from 'node:util';
+import { gzip as gzipCb } from 'node:zlib';
 import os from 'node:os';
 import {
   DATA_DIR,
@@ -25,9 +27,12 @@ import {
   DIST_DIR,
   DTYPE,
   FAST_WORKERS,
+  HAS_MLX_ENV,
   JOB_CHUNK_CHARS,
+  MLX_INFLIGHT,
   MODELS_DIR,
   ORT_THREADS,
+  PERF_CORE_COUNT,
   PORT,
   SHIPPED_VOICES,
   WORKER_COUNT,
@@ -35,7 +40,7 @@ import {
   preflight,
 } from './config.js';
 import { createAnnotationsRouter } from './annotations-router.js';
-import { detectCapabilities } from './fast-tts.js';
+import { detectCapabilities, float32ToInt16Buffer } from './fast-tts.js';
 import { createIngestRouter } from './ingest-router.js';
 import { createJobsService } from './jobs-service.js';
 import { createLibraryRouter } from './library-router.js';
@@ -52,7 +57,8 @@ console.log(`========================================`);
 console.log(`Kokoro-82M TTS backend`);
 console.log(`  dtype:    ${DTYPE}`);
 console.log(`  port:     ${PORT}`);
-console.log(`  workers:  ${WORKER_COUNT} (${os.cpus().length} CPUs visible)`);
+console.log(`  workers:  ${WORKER_COUNT} CPU (${PERF_CORE_COUNT} P-cores / ${os.cpus().length} total)${HAS_MLX_ENV ? ` + MLX Metal GPU (inflight=${MLX_INFLIGHT})` : ''}`);
+console.log(`  chunk:    ${JOB_CHUNK_CHARS} chars`);
 console.log(`  cache:    ./public/models/ (offline, LFS-tracked)`);
 console.log(`========================================`);
 
@@ -63,6 +69,7 @@ const pool = createWorkerPool({
   dtype: DTYPE,
   ortThreads: ORT_THREADS,
   disableMlx: DISABLE_MLX,
+  mlxInflight: MLX_INFLIGHT,
 });
 const jobsService = createJobsService({
   pool,
@@ -72,12 +79,85 @@ const jobsService = createJobsService({
   jobChunkChars: JOB_CHUNK_CHARS,
 });
 
+const gzipAsync = promisify(gzipCb);
+const COMPRESSIBLE_CT_RE =
+  /^(?:application\/json|application\/rss\+xml|application\/javascript|text\/(?!event-stream)|image\/svg\+xml)/i;
+
+/**
+ * Lightweight zero-dependency gzip middleware for JSON, RSS XML, HTML, CSS,
+ * JS, and SVG payloads > 1 KB. Explicitly skips SSE, binary audio, WASM,
+ * HEAD, and 206 byte-range responses (including res.sendFile streams).
+ */
+function gzipMiddleware(req, res, next) {
+  if (req.method === 'HEAD') return next();
+  const accept = String(req.headers['accept-encoding'] || '');
+  if (!accept.includes('gzip')) return next();
+
+  const origSend = res.send.bind(res);
+  let sendingCompressed = false;
+
+  res.send = function sendWithGzip(body) {
+    if (
+      sendingCompressed ||
+      res.headersSent ||
+      res.statusCode !== 200 ||
+      res.getHeader('Content-Encoding') ||
+      body == null
+    ) {
+      return origSend(body);
+    }
+
+    const ct = String(res.getHeader('Content-Type') || '');
+    if (!COMPRESSIBLE_CT_RE.test(ct)) {
+      return origSend(body);
+    }
+
+    let raw;
+    if (Buffer.isBuffer(body)) {
+      raw = body;
+    } else if (typeof body === 'string') {
+      raw = Buffer.from(body, 'utf8');
+    } else {
+      return origSend(body);
+    }
+
+    if (raw.byteLength <= 1024) {
+      return origSend(body);
+    }
+
+    res.vary('Accept-Encoding');
+    sendingCompressed = true;
+    gzipAsync(raw)
+      .then((compressed) => {
+        if (res.headersSent || res.writableEnded) return;
+        res.setHeader('Content-Encoding', 'gzip');
+        res.setHeader('Content-Length', String(compressed.byteLength));
+        origSend(compressed);
+      })
+      .catch(() => {
+        if (!res.headersSent && !res.writableEnded) {
+          origSend(raw);
+        }
+      });
+    return res;
+  };
+
+  next();
+}
+
 const app = express();
 app.use(
   cors({
-    exposedHeaders: ['X-Sample-Rate', 'X-Duration-Seconds', 'X-Sentence-Count', 'Content-Disposition'],
+    exposedHeaders: [
+      'X-Sample-Rate',
+      'X-Duration-Seconds',
+      'X-Sentence-Count',
+      'X-PCM-Format',
+      'Content-Disposition',
+    ],
   }),
 );
+app.use(gzipMiddleware);
 app.use(express.json({ limit: '25mb' }));
 app.use((err, _req, res, next) => {
   if (err && err.type === 'entity.parse.failed') {
@@ -109,11 +189,11 @@ app.get('/api/health', (_req, res) => {
 
 app.post('/api/generate', async (req, res) => {
   try {
-    if (!pool.isCpuReady()) {
+    if (!pool.isKokoroReady()) {
       res.set('Retry-After', '5');
       return res.status(503).json({ error: 'Worker pool is still warming.' });
     }
-    const { text, voice = 'af_heart', speed = 1 } = req.body || {};
+    const { text, voice = 'af_heart', speed = 1, format = 'float32' } = req.body || {};
     if (!text || typeof text !== 'string') {
       return res.status(400).json({ error: 'Field "text" (string) is required.' });
     }
@@ -122,13 +202,25 @@ app.post('/api/generate', async (req, res) => {
     const preview = text.replace(/\s+/g, ' ').slice(0, 40);
     console.log(`[server] generate voice=${voice} speed=${resolvedSpeed} "${preview}…"`);
 
-    const { pcm, sampleRate } = await pool.submit(text, voice, {
+    const result = await pool.submit(text, voice, {
       priority: true,
       speed: resolvedSpeed,
     });
-    const buffer = Buffer.from(pcm.buffer, pcm.byteOffset, pcm.byteLength);
+    const { pcm, sampleRate } = result;
 
+    if (format === 'int16') {
+      const int16Buf = result.pcmInt16 ?? float32ToInt16Buffer(pcm);
+      res.set('Content-Type', 'application/octet-stream');
+      res.set('X-PCM-Format', 'int16');
+      res.set('X-Sample-Rate', String(sampleRate));
+      res.set('X-Duration-Seconds', (int16Buf.byteLength / 2 / sampleRate).toFixed(3));
+      res.send(int16Buf);
+      return;
+    }
+
+    const buffer = Buffer.from(pcm.buffer, pcm.byteOffset, pcm.byteLength);
     res.set('Content-Type', 'application/octet-stream');
+    res.set('X-PCM-Format', 'float32');
     res.set('X-Sample-Rate', String(sampleRate));
     res.set('X-Duration-Seconds', (pcm.length / sampleRate).toFixed(3));
     res.send(buffer);
@@ -140,7 +232,7 @@ app.post('/api/generate', async (req, res) => {
 
 app.post('/api/stream', async (req, res) => {
   try {
-    if (!pool.isCpuReady()) {
+    if (!pool.isKokoroReady()) {
       res.set('Retry-After', '5');
       return res.status(503).json({ error: 'Worker pool is still warming.' });
     }

@@ -1,21 +1,39 @@
 #!/usr/bin/env python3
 """
-server/mlx-worker.py — Persistent Apple Silicon Metal GPU Kokoro-82M worker.
+server/mlx-worker.py — Persistent 3-stage pipelined Apple Silicon Metal GPU
+Kokoro-82M worker.
 
-Runs alongside the Node ONNX CPU workers so Kokoro synthesis uses BOTH the
-Apple Silicon Metal GPU (via mlx-audio) AND the CPU cores simultaneously,
-roughly doubling real Kokoro throughput on Apple M-series Macs.
+Why we call KokoroPipeline + model(...) directly instead of model.generate():
+  mlx_audio's Model.generate() clears `pipeline.voices = {}` on EVERY call
+  (re-reading voice embeddings from disk on every chunk), runs unnecessary
+  timestamp alignment, and forces `mx.clear_cache()` after every segment.
+
+Thread-safety architecture (ALL MLX / Metal calls live exclusively on the
+main thread):
+  Stage 1 (Producer thread, pure CPU): reads JSONL stdin, splits segments,
+          runs g2p + en_tokenize → pushes phoneme chunks to `phonemized_q`.
+  Stage 2 (Main thread, Metal GPU): loads cached voice pack, runs Kokoro
+          forward pass, converts to float32 numpy → pushes to `write_q`.
+          Flushes Metal cache periodically (or when idle), never per chunk.
+  Stage 3 (Writer thread, pure CPU + I/O): converts float32→int16, writes
+          atomically to disk (or base64-encodes for interactive replies),
+          and emits JSON lines on stdout.
 
 Protocol (JSON lines over stdin/stdout):
   Out on boot: {"type": "ready", "pid": 12345}
-  In:          {"id": 1, "text": "...", "voice": "af_heart", "outPath": "/path/to/chunk.pcm"}
-  Out:         {"id": 1, "ok": true, "sampleRate": 24000, "dataBytes": 96000, "durationSec": 2.0}
+  In:          {"id": 1, "text": "...", "voice": "af_heart", "speed": 1.0, "outPath": "/path/to/chunk.pcm" | null}
+  Out (disk):  {"id": 1, "ok": true, "writtenToDisk": true, "sampleRate": 24000, "dataBytes": 96000, "durationSec": 2.0}
+  Out (live):  {"id": 1, "ok": true, "writtenToDisk": false, "sampleRate": 24000, "dataBytes": 96000, "durationSec": 2.0, "pcmInt16B64": "..."}
                {"id": 1, "ok": false, "error": "..."}
 """
 
+import base64
 import json
 import os
+import queue
+import re
 import sys
+import threading
 import warnings
 
 warnings.filterwarnings("ignore")
@@ -28,8 +46,12 @@ import mlx.core as mx
 import numpy as np
 from mlx_audio.tts.utils import load_model
 
+# Default stays bf16 because it is cached offline locally. Set
+# MLX_KOKORO_MODEL=mlx-community/Kokoro-82M-8bit for lower memory bandwidth.
 MODEL_ID = os.environ.get("MLX_KOKORO_MODEL", "mlx-community/Kokoro-82M-bf16")
 SAMPLE_RATE = 24000
+CLEAR_CACHE_EVERY = max(1, int(os.environ.get("MLX_CLEAR_CACHE_EVERY", "32")))
+SPLIT_RE = re.compile(r"\n+")
 
 
 def emit(obj: dict) -> None:
@@ -49,77 +71,187 @@ def float32_to_int16_bytes(audio: np.ndarray) -> bytes:
     return int16.tobytes()
 
 
+def phonemize_text(pipeline, text: str) -> list:
+    """Pure-CPU phonemization & tokenization (safe on producer thread)."""
+    cleaned = str(text or "").strip()
+    if not cleaned:
+        return []
+    segments = SPLIT_RE.split(cleaned)
+    phoneme_chunks = []
+    for seg in segments:
+        seg = seg.strip()
+        if not seg:
+            continue
+        _, tokens = pipeline.g2p(seg)
+        for _, ps, _ in pipeline.en_tokenize(tokens):
+            if not ps:
+                continue
+            phoneme_chunks.append(ps[:510] if len(ps) > 510 else ps)
+    return phoneme_chunks
+
+
 def main() -> None:
-    # Redirect any library prints during load to stderr so stdout stays pure JSON.
+    # Redirect any library prints during load/inference to stderr so stdout stays pure JSON.
     real_stdout = sys.stdout
     sys.stdout = sys.stderr
     try:
         model = load_model(MODEL_ID)
-        # Warm up Metal shaders once at boot
-        for _ in model.generate(text="Ready.", voice="af_heart", speed=1.0, lang_code="a"):
-            pass
+        pipelines = {
+            "a": model._get_pipeline("a"),
+            "b": model._get_pipeline("b"),
+        }
+        # Pre-warm default voice pack & Metal shaders once at boot.
+        warm_pack = pipelines["a"].load_voice("af_heart")
+        warm_ps = phonemize_text(pipelines["a"], "Ready.")
+        if warm_ps:
+            ps = warm_ps[0]
+            ref_s = warm_pack[min(len(ps) - 1, warm_pack.shape[0] - 1)]
+            _ = model(ps, ref_s, 1.0, return_output=False)
         mx.clear_cache()
-    finally:
+    except Exception as e:
         sys.stdout = real_stdout
+        print(f"[mlx-worker] fatal boot error: {e}", file=sys.stderr, flush=True)
+        sys.exit(1)
 
-    emit({"type": "ready", "pid": os.getpid()})
+    # Restore real stdout only for the writer thread's emit() helper.
+    stdout_lock = threading.Lock()
 
-    for raw_line in sys.stdin:
-        line = raw_line.strip()
-        if not line:
-            continue
+    def emit_safe(obj: dict) -> None:
+        line = json.dumps(obj) + "\n"
+        with stdout_lock:
+            real_stdout.write(line)
+            real_stdout.flush()
+
+    phonemized_q: queue.Queue = queue.Queue(maxsize=4)
+    write_q: queue.Queue = queue.Queue(maxsize=4)
+
+    def producer_loop() -> None:
         try:
-            req = json.loads(line)
-        except Exception as e:
-            emit({"id": -1, "ok": False, "error": f"invalid json: {e}"})
+            for raw_line in sys.stdin:
+                line = raw_line.strip()
+                if not line:
+                    continue
+                try:
+                    req = json.loads(line)
+                except Exception as e:
+                    phonemized_q.put(({"id": -1}, None, f"invalid json: {e}"))
+                    continue
+
+                voice = req.get("voice") or "af_heart"
+                lang = lang_for_voice(voice)
+                try:
+                    ps_chunks = phonemize_text(pipelines[lang], req.get("text", ""))
+                    phonemized_q.put((req, ps_chunks, None))
+                except Exception as e:
+                    phonemized_q.put((req, None, str(e)))
+        finally:
+            phonemized_q.put(None)
+
+    def writer_loop() -> None:
+        while True:
+            item = write_q.get()
+            if item is None:
+                break
+            req, parts, err = item
+            req_id = req.get("id")
+            if err is not None:
+                emit_safe({"id": req_id, "ok": False, "error": err})
+                continue
+
+            out_path = req.get("outPath")
+            try:
+                audio = np.concatenate(parts) if parts else np.zeros(0, dtype=np.float32)
+                pcm_bytes = float32_to_int16_bytes(audio)
+                duration_sec = float(len(audio) / SAMPLE_RATE)
+
+                if out_path:
+                    tmp_path = out_path + ".tmp"
+                    with open(tmp_path, "wb") as f:
+                        f.write(pcm_bytes)
+                    os.replace(tmp_path, out_path)
+                    emit_safe(
+                        {
+                            "id": req_id,
+                            "ok": True,
+                            "writtenToDisk": True,
+                            "sampleRate": SAMPLE_RATE,
+                            "dataBytes": len(pcm_bytes),
+                            "durationSec": duration_sec,
+                        }
+                    )
+                else:
+                    emit_safe(
+                        {
+                            "id": req_id,
+                            "ok": True,
+                            "writtenToDisk": False,
+                            "sampleRate": SAMPLE_RATE,
+                            "dataBytes": len(pcm_bytes),
+                            "durationSec": duration_sec,
+                            "pcmInt16B64": base64.b64encode(pcm_bytes).decode("ascii"),
+                        }
+                    )
+            except Exception as e:
+                emit_safe({"id": req_id, "ok": False, "error": str(e)})
+
+    producer = threading.Thread(target=producer_loop, name="mlx-phonemize", daemon=True)
+    writer = threading.Thread(target=writer_loop, name="mlx-writer", daemon=True)
+    producer.start()
+    writer.start()
+
+    emit_safe({"type": "ready", "pid": os.getpid()})
+
+    # Stage 2 (Main thread): exclusively owns all MLX / Metal GPU execution.
+    chunks_since_clear = 0
+    while True:
+        item = phonemized_q.get()
+        if item is None:
+            break
+        req, ps_chunks, err = item
+        if err is not None:
+            write_q.put((req, None, err))
             continue
 
-        req_id = req.get("id")
-        text = req.get("text", "")
-        voice = req.get("voice", "af_heart")
-        out_path = req.get("outPath")
+        voice = req.get("voice") or "af_heart"
+        lang = lang_for_voice(voice)
         try:
             speed = max(0.5, min(2.5, float(req.get("speed", 1.0))))
         except (TypeError, ValueError):
             speed = 1.0
 
         try:
+            if not ps_chunks:
+                write_q.put((req, [], None))
+                continue
+
+            pipeline = pipelines[lang]
+            # Voice embeddings stay cached in pipeline.voices (never wiped).
+            pack = pipeline.load_voice(voice)
+            max_pack_idx = pack.shape[0] - 1
             parts = []
-            sys.stdout = sys.stderr
-            try:
-                for res in model.generate(
-                    text=text,
-                    voice=voice,
-                    speed=speed,
-                    lang_code=lang_for_voice(voice),
-                ):
-                    arr = np.asarray(res.audio, dtype=np.float32).reshape(-1)
-                    if arr.size > 0:
-                        parts.append(arr)
+            for ps in ps_chunks:
+                ref_s = pack[min(max(0, len(ps) - 1), max_pack_idx)]
+                audio = model(ps, ref_s, speed, return_output=False)
+                # model() calls mx.eval internally; materialize to numpy before
+                # handing off to the CPU writer thread.
+                arr = np.asarray(audio, dtype=np.float32).reshape(-1)
+                if arr.size > 0:
+                    parts.append(arr)
+                chunks_since_clear += 1
+
+            write_q.put((req, parts, None))
+
+            if chunks_since_clear >= CLEAR_CACHE_EVERY or (
+                phonemized_q.empty() and chunks_since_clear >= 8
+            ):
                 mx.clear_cache()
-            finally:
-                sys.stdout = real_stdout
-
-            audio = np.concatenate(parts) if parts else np.zeros(0, dtype=np.float32)
-            pcm_bytes = float32_to_int16_bytes(audio)
-
-            if out_path:
-                tmp_path = out_path + ".tmp"
-                with open(tmp_path, "wb") as f:
-                    f.write(pcm_bytes)
-                os.replace(tmp_path, out_path)
-
-            emit(
-                {
-                    "id": req_id,
-                    "ok": True,
-                    "sampleRate": SAMPLE_RATE,
-                    "dataBytes": len(pcm_bytes),
-                    "durationSec": len(audio) / SAMPLE_RATE,
-                }
-            )
+                chunks_since_clear = 0
         except Exception as e:
-            emit({"id": req_id, "ok": False, "error": str(e)})
+            write_q.put((req, None, str(e)))
+
+    write_q.put(None)
+    writer.join()
+    sys.stdout = real_stdout
 
 
 if __name__ == "__main__":

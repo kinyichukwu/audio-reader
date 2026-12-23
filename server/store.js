@@ -162,6 +162,13 @@ export function createStore(dataRoot = process.env.DATA_DIR || resolve(__dirname
     return next;
   };
 
+  // Instance-scoped in-memory library & tombstone caches so GET /api/library
+  // and GET /api/library/:id avoid re-reading and re-parsing every book JSON
+  // from disk on every request.
+  let libraryCache = null; // Map<string, DocumentRecord>
+  let libraryCachePromise = null;
+  let tombstonesCache = null; // string[]
+
   async function init() {
     await mkdir(libraryDir, { recursive: true });
     await mkdir(annotationsDir, { recursive: true });
@@ -177,14 +184,47 @@ export function createStore(dataRoot = process.env.DATA_DIR || resolve(__dirname
     return full;
   }
 
+  async function ensureLibraryCache() {
+    if (libraryCache) return libraryCache;
+    if (libraryCachePromise) return libraryCachePromise;
+    libraryCachePromise = (async () => {
+      await mkdir(libraryDir, { recursive: true });
+      const entries = await readdir(libraryDir, { withFileTypes: true });
+      const map = new Map();
+      await Promise.all(
+        entries.map(async (entry) => {
+          if (!entry.isFile() || !entry.name.endsWith('.json') || entry.name.startsWith('_')) {
+            return;
+          }
+          try {
+            const raw = await readFile(join(libraryDir, entry.name), 'utf8');
+            const doc = JSON.parse(raw);
+            if (doc && typeof doc.id === 'string' && Array.isArray(doc.textChunks)) {
+              map.set(doc.id, doc);
+            }
+          } catch (err) {
+            console.warn(`[store] skipping corrupt library file ${entry.name}:`, err.message);
+          }
+        }),
+      );
+      libraryCache = map;
+      return map;
+    })().finally(() => {
+      libraryCachePromise = null;
+    });
+    return libraryCachePromise;
+  }
+
   async function readTombstones() {
+    if (tombstonesCache) return tombstonesCache.slice();
     try {
       const raw = await readFile(tombstonesPath, 'utf8');
       const parsed = JSON.parse(raw);
-      return Array.isArray(parsed) ? parsed.filter((x) => typeof x === 'string') : [];
+      tombstonesCache = Array.isArray(parsed) ? parsed.filter((x) => typeof x === 'string') : [];
     } catch {
-      return [];
+      tombstonesCache = [];
     }
+    return tombstonesCache.slice();
   }
 
   async function addTombstone(id) {
@@ -194,6 +234,7 @@ export function createStore(dataRoot = process.env.DATA_DIR || resolve(__dirname
       list.push(id);
       const trimmed = list.length > MAX_TOMBSTONES ? list.slice(-MAX_TOMBSTONES) : list;
       await writeJsonAtomic(tombstonesPath, trimmed);
+      tombstonesCache = trimmed;
     });
   }
 
@@ -201,47 +242,28 @@ export function createStore(dataRoot = process.env.DATA_DIR || resolve(__dirname
     return withTombstones(async () => {
       const list = await readTombstones();
       if (!list.includes(id)) return;
-      await writeJsonAtomic(
-        tombstonesPath,
-        list.filter((x) => x !== id),
-      );
+      const next = list.filter((x) => x !== id);
+      await writeJsonAtomic(tombstonesPath, next);
+      tombstonesCache = next;
     });
   }
 
   async function listLibrary() {
-    await mkdir(libraryDir, { recursive: true });
-    const [entries, deletedIds] = await Promise.all([
-      readdir(libraryDir, { withFileTypes: true }),
+    const [cache, deletedIds] = await Promise.all([
+      ensureLibraryCache(),
       readTombstones(),
     ]);
-
-    const documents = [];
-    for (const entry of entries) {
-      if (!entry.isFile() || !entry.name.endsWith('.json') || entry.name.startsWith('_')) {
-        continue;
-      }
-      try {
-        const raw = await readFile(join(libraryDir, entry.name), 'utf8');
-        const doc = JSON.parse(raw);
-        if (doc && typeof doc.id === 'string' && Array.isArray(doc.textChunks)) {
-          documents.push(doc);
-        }
-      } catch (err) {
-        console.warn(`[store] skipping corrupt library file ${entry.name}:`, err.message);
-      }
-    }
-    documents.sort((a, b) => (b.addedAt || 0) - (a.addedAt || 0));
+    const documents = Array.from(cache.values())
+      .map((doc) => ({ ...doc }))
+      .sort((a, b) => (b.addedAt || 0) - (a.addedAt || 0));
     return { documents, deletedIds };
   }
 
   async function getLibraryDoc(id) {
     if (!isValidId(id)) return null;
-    try {
-      const raw = await readFile(docFilePath(id), 'utf8');
-      return JSON.parse(raw);
-    } catch {
-      return null;
-    }
+    const cache = await ensureLibraryCache();
+    const doc = cache.get(id);
+    return doc ? { ...doc } : null;
   }
 
   async function putLibraryDoc(doc) {
@@ -272,8 +294,9 @@ export function createStore(dataRoot = process.env.DATA_DIR || resolve(__dirname
     }
 
     await writeJsonAtomic(docFilePath(record.id), record);
+    if (libraryCache) libraryCache.set(record.id, record);
     await removeTombstone(record.id);
-    return record;
+    return { ...record };
   }
 
   async function updateLibraryProgress(id, lastReadIndex, updatedAt = Date.now()) {
@@ -292,12 +315,14 @@ export function createStore(dataRoot = process.env.DATA_DIR || resolve(__dirname
       updatedAt: Number(updatedAt) || Date.now(),
     };
     await writeJsonAtomic(docFilePath(id), updated);
-    return updated;
+    if (libraryCache) libraryCache.set(id, updated);
+    return { ...updated };
   }
 
   async function deleteLibraryDoc(id) {
     if (!isValidId(id)) throw new Error('Invalid document id');
     await rm(docFilePath(id), { force: true });
+    if (libraryCache) libraryCache.delete(id);
     await withDocAnnotations(id, async () => {
       await rm(annotationsFilePath(id), { force: true }).catch(() => {});
     });

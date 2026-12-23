@@ -32,10 +32,12 @@
  * ORT's HandleScope bug rules out threads entirely.
  */
 
+import { rename, unlink, writeFile } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { KokoroTTS } from 'kokoro-js';
 import { StyleTextToSpeech2Model, AutoTokenizer, env } from '@huggingface/transformers';
+import { float32ToInt16Buffer } from './fast-tts.js';
 import { clampSpeed } from './text.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -74,10 +76,35 @@ process.on('message', async (msg) => {
         process.send({ id: msg.id, ok: false, error: 'worker not ready' });
         return;
     }
-    const { id, text, voice, speed = 1 } = msg;
+    const { id, text, voice, speed = 1, outPath = null } = msg;
     const resolvedSpeed = clampSpeed(speed, 1);
     try {
         const out = await tts.generate(text, { voice, speed: resolvedSpeed });
+        if (outPath) {
+            // Convert Float32 → Int16 and write atomically inside the worker
+            // process so zero PCM crosses IPC and the Express event loop stays free.
+            const int16Buf = float32ToInt16Buffer(out.audio);
+            const tmpPath = `${outPath}.tmp`;
+            let renamed = false;
+            try {
+                await writeFile(tmpPath, int16Buf);
+                await rename(tmpPath, outPath);
+                renamed = true;
+            } finally {
+                if (!renamed) {
+                    await unlink(tmpPath).catch(() => {});
+                }
+            }
+            process.send({
+                id,
+                ok: true,
+                writtenToDisk: true,
+                sampleRate: out.sampling_rate,
+                dataBytes: int16Buf.byteLength,
+                durationSec: out.audio.length / out.sampling_rate,
+            });
+            return;
+        }
         // Forked with serialization: 'advanced' (V8 structured clone), so
         // Float32Array transfers in raw binary with zero JSON float overhead.
         process.send({

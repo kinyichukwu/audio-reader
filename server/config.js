@@ -1,8 +1,10 @@
 /**
  * server/config.js — Environment configuration, paths, voice roster, LAN IP
- * discovery, and offline model weight preflight check.
+ * discovery, P-core detection, and offline model weight preflight check.
  */
 
+import { execFileSync } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { access } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -18,17 +20,58 @@ export const MODEL_ID = 'onnx-community/Kokoro-82M-v1.0-ONNX';
 export const DTYPE = process.env.DTYPE || 'q8';
 
 const CPU_COUNT = os.cpus().length || 4;
-// Default workers = all logical CPUs, capped at 10 (~150 MB resident each).
-export const WORKER_COUNT = Number(
-  process.env.WORKER_COUNT || Math.min(10, Math.max(1, CPU_COUNT)),
-);
-// 1 ORT thread per worker prevents N workers from oversubscribing cores.
-export const ORT_THREADS = Number(process.env.ORT_THREADS || 1);
-export const JOB_CHUNK_CHARS = Math.max(80, Number(process.env.JOB_CHUNK_CHARS || 320));
-export const FAST_WORKERS = Number(
-  process.env.FAST_WORKERS || Math.min(10, Math.max(2, CPU_COUNT)),
-);
+
+/**
+ * On Apple Silicon Macs, return the number of performance cores (P-cores)
+ * so CPU ONNX workers don't create slow E-core stragglers or saturate unified
+ * memory bandwidth while MLX Metal GPU runs. Falls back to logical CPU count.
+ */
+function detectPerfCoreCount() {
+  if (process.platform === 'darwin') {
+    try {
+      const out = execFileSync('sysctl', ['-n', 'hw.perflevel0.physicalcpu'], {
+        encoding: 'utf8',
+        timeout: 1000,
+        stdio: ['ignore', 'pipe', 'ignore'],
+      }).trim();
+      const n = Number(out);
+      if (Number.isInteger(n) && n > 0) return n;
+    } catch {
+      // Non-Apple-Silicon Mac or sysctl unavailable
+    }
+  }
+  return CPU_COUNT;
+}
+
+export const PERF_CORE_COUNT = detectPerfCoreCount();
 export const DISABLE_MLX = process.env.DISABLE_MLX === '1';
+export const HAS_MLX_ENV =
+  !DISABLE_MLX &&
+  existsSync(resolve(SERVER_DIR, '.venv/bin/python')) &&
+  existsSync(resolve(SERVER_DIR, 'mlx-worker.py'));
+
+// Explicit WORKER_COUNT (including "0" for pure MLX GPU mode) always wins.
+// Otherwise, when MLX Metal GPU is present, cap CPU workers to P-cores so they
+// complement the GPU instead of contending on unified memory bandwidth.
+export const WORKER_COUNT =
+  process.env.WORKER_COUNT !== undefined && process.env.WORKER_COUNT !== ''
+    ? Math.max(0, Number(process.env.WORKER_COUNT))
+    : HAS_MLX_ENV
+      ? Math.min(8, Math.max(1, PERF_CORE_COUNT))
+      : Math.min(10, Math.max(1, CPU_COUNT));
+
+// 1 ORT thread per worker prevents N workers from oversubscribing cores.
+export const ORT_THREADS = Math.max(1, Number(process.env.ORT_THREADS || 1));
+// ~420 chars keeps chunks safely under Kokoro's 510-phoneme limit while cutting
+// per-call launch & phonemization overhead by ~25% vs 320.
+export const JOB_CHUNK_CHARS = Math.max(80, Number(process.env.JOB_CHUNK_CHARS || 420));
+export const FAST_WORKERS = Math.max(
+  1,
+  Number(process.env.FAST_WORKERS || Math.min(10, Math.max(2, CPU_COUNT))),
+);
+// Number of pipelined requests allowed in flight to mlx-worker.py (chunk N+1
+// phonemizes on CPU while chunk N renders on Metal GPU).
+export const MLX_INFLIGHT = Math.max(1, Number(process.env.MLX_INFLIGHT || 2));
 
 export const SHIPPED_VOICES = [
   'af_heart', 'af_alloy', 'af_aoede', 'af_bella', 'af_jessica', 'af_kore',

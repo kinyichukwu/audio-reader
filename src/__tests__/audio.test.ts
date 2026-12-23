@@ -14,7 +14,7 @@
  */
 
 import { describe, it, expect } from 'vitest';
-import { concatPcm, encodeWav, filenameFromPdfName } from '../audio';
+import { concatPcm, encodeWav, encodeWavFromInt16, filenameFromPdfName } from '../audio';
 
 /* ------------------------------------------------------------------ */
 /* concatPcm                                                             */
@@ -127,6 +127,32 @@ describe('encodeWav', () => {
     expect(bytes[9]).toBe('A'.charCodeAt(0));
     expect(bytes[10]).toBe('V'.charCodeAt(0));
     expect(bytes[11]).toBe('E'.charCodeAt(0));
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/* encodeWavFromInt16                                                    */
+/* ------------------------------------------------------------------ */
+
+describe('encodeWavFromInt16', () => {
+  it('wraps raw Int16 LE bytes in a valid 44-byte RIFF/WAVE header without resampling', async () => {
+    const pcm = new Int16Array([0, 16384, -16384, 32767, -32768]);
+    const rawBytes = new Uint8Array(pcm.buffer);
+    const blob = encodeWavFromInt16(rawBytes, 24000);
+
+    expect(blob.type).toBe('audio/wav');
+    expect(blob.size).toBe(44 + rawBytes.byteLength);
+
+    const view = new DataView(await blob.arrayBuffer());
+    expect(String.fromCharCode(view.getUint8(0), view.getUint8(1), view.getUint8(2), view.getUint8(3))).toBe('RIFF');
+    expect(view.getUint32(4, true)).toBe(36 + rawBytes.byteLength);
+    expect(String.fromCharCode(view.getUint8(8), view.getUint8(9), view.getUint8(10), view.getUint8(11))).toBe('WAVE');
+    expect(view.getUint32(24, true)).toBe(24000);
+    expect(view.getUint16(34, true)).toBe(16);
+    expect(view.getUint32(40, true)).toBe(rawBytes.byteLength);
+    expect(view.getInt16(44 + 2, true)).toBe(16384);
+    expect(view.getInt16(44 + 4, true)).toBe(-16384);
+    expect(view.getInt16(44 + 8, true)).toBe(-32768);
   });
 });
 

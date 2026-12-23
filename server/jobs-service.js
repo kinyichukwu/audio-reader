@@ -315,6 +315,7 @@ export function createJobsService({
             macVoice,
             outWav,
             job.abortController.signal,
+            clampSpeed(job.speed, 1),
           );
           if (job.cancelled || job.status === 'cancelled') return;
 
