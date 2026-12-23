@@ -2,11 +2,43 @@
  * src/types.ts — Shared UI types, constants, and formatting helpers.
  */
 
-import { DEFAULT_VOICE_ID, KOKORO_VOICES, type TTSBackendMode } from './tts';
+import { DEFAULT_VOICE_ID, KOKORO_VOICES, normalizeVoiceId, type TTSBackendMode } from './tts';
 import type { JobEngine } from './jobs';
 import type { DocumentRecord } from './library';
 
 export type ViewName = 'dashboard' | 'library' | 'reader' | 'settings';
+
+export type ThemeMode = 'light' | 'dark' | 'sepia';
+
+export type DocumentSourceType = 'pdf' | 'epub' | 'url' | 'text';
+
+export interface ChapterInfo {
+  id: string;
+  title: string;
+  /** Inclusive sentence index in DocumentRecord.textChunks (0-based). */
+  startIndex: number;
+  /** Exclusive sentence index in DocumentRecord.textChunks (1..totalSentences). */
+  endIndex: number;
+  /** Optional TOC nesting depth (0 = top-level). */
+  level?: number;
+  /** Optional 1-based page number (PDF). */
+  pageNumber?: number;
+}
+
+export interface ExportProgress {
+  /** Sentences completed so far. */
+  done: number;
+  /** Best-estimate total sentence count (pre-flight from text chunks). */
+  total: number;
+  /** 0–1 */
+  fraction: number;
+  /** The most recent sentence synthesized — useful for "now reading:" UI. */
+  currentText?: string;
+  /** Cumulative audio seconds generated — shows projected file length. */
+  audioSeconds: number;
+  /** Estimated remaining seconds until export finishes. */
+  etaSeconds?: number;
+}
 
 export type Document = DocumentRecord;
 
@@ -25,6 +57,7 @@ export interface Settings {
   preferredFormat: 'wav' | 'mp3';
   ttsBackend: TTSBackendMode;
   exportEngine: JobEngine;
+  theme: ThemeMode;
 }
 
 export interface ServerCapabilities {
@@ -57,7 +90,33 @@ export const DEFAULT_SETTINGS: Settings = {
   preferredFormat: 'mp3',
   ttsBackend: 'auto',
   exportEngine: 'kokoro',
+  theme: 'light',
 };
+
+export function normalizeTheme(value: unknown): ThemeMode {
+  return value === 'light' || value === 'dark' || value === 'sepia' ? value : 'light';
+}
+
+export function loadSettings(): Settings {
+  try {
+    if (typeof localStorage === 'undefined') return { ...DEFAULT_SETTINGS };
+    const raw = localStorage.getItem('aa-settings');
+    if (!raw) return { ...DEFAULT_SETTINGS };
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { ...DEFAULT_SETTINGS };
+    }
+    const merged: Settings = {
+      ...DEFAULT_SETTINGS,
+      ...(parsed as Partial<Settings>),
+    };
+    merged.voice = normalizeVoiceId(merged.voice);
+    merged.theme = normalizeTheme((parsed as { theme?: unknown }).theme);
+    return merged;
+  } catch {
+    return { ...DEFAULT_SETTINGS };
+  }
+}
 
 export const NAV_ITEMS: Array<{ id: ViewName; label: string; icon: string }> = [
   { id: 'dashboard', label: 'Dashboard', icon: 'dashboard' },

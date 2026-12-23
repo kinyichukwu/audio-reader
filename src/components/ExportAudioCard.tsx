@@ -1,6 +1,6 @@
 import React from 'react';
 import type { ExportProgress } from '../export';
-import type { JobEngine } from '../jobs';
+import { formatEta, type JobEngine } from '../jobs';
 import { Icon } from './Icon';
 
 export const ExportAudioCard: React.FC<{
@@ -33,6 +33,10 @@ export const ExportAudioCard: React.FC<{
     const audioSec = Math.round(exportProgress?.audioSeconds ?? 0);
     const mins = Math.floor(audioSec / 60);
     const secs = audioSec % 60;
+    const etaLabel =
+      exportProgress?.etaSeconds != null && exportProgress.etaSeconds > 0
+        ? formatEta(exportProgress.etaSeconds)
+        : '';
     return (
       <div className="rounded-2xl p-5 bg-surface-container-lowest shadow-ambient">
         <div className="flex items-center gap-2">
@@ -40,6 +44,11 @@ export const ExportAudioCard: React.FC<{
           <span className="font-label text-xs font-semibold tracking-wide uppercase">
             Rendering audio… ({pct}%)
           </span>
+          {etaLabel && (
+            <span className="ml-auto text-[11px] font-label font-medium text-secondary">
+              {etaLabel}
+            </span>
+          )}
         </div>
         <div className="mt-3 text-[11px] font-label text-on-surface-variant flex justify-between">
           <span>

@@ -44,10 +44,17 @@ export function packJobChunks(sentences, maxChars = 320) {
 export function sanitizeDownloadStem(title) {
   return (
     String(title || 'audio')
-      .replace(/\.pdf$/i, '')
+      .replace(/\.(pdf|epub)$/i, '')
       .replace(/[\\/:*?"<>|\r\n]+/g, '_')
       .replace(/\s+/g, ' ')
       .trim()
       .slice(0, 120) || 'audio'
   );
+}
+
+/** Clamp TTS speech speed to Kokoro's supported [0.5, 2.5] range. */
+export function clampSpeed(speed, fallback = 1) {
+  const n = Number(speed);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(2.5, Math.max(0.5, n));
 }

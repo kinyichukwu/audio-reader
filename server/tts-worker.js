@@ -36,6 +36,7 @@ import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { KokoroTTS } from 'kokoro-js';
 import { StyleTextToSpeech2Model, AutoTokenizer, env } from '@huggingface/transformers';
+import { clampSpeed } from './text.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
@@ -73,9 +74,10 @@ process.on('message', async (msg) => {
         process.send({ id: msg.id, ok: false, error: 'worker not ready' });
         return;
     }
-    const { id, text, voice } = msg;
+    const { id, text, voice, speed = 1 } = msg;
+    const resolvedSpeed = clampSpeed(speed, 1);
     try {
-        const out = await tts.generate(text, { voice });
+        const out = await tts.generate(text, { voice, speed: resolvedSpeed });
         // Forked with serialization: 'advanced' (V8 structured clone), so
         // Float32Array transfers in raw binary with zero JSON float overhead.
         process.send({

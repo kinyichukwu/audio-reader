@@ -1,6 +1,19 @@
 import React, { useMemo, useState } from 'react';
-import { formatRelative, type Document } from '../types';
+import { formatRelative, type Document, type DocumentSourceType } from '../types';
 import { Icon } from '../components/Icon';
+
+function sourceIcon(sourceType?: DocumentSourceType): string {
+  switch (sourceType) {
+    case 'epub':
+      return 'menu_book';
+    case 'url':
+      return 'language';
+    case 'text':
+      return 'article';
+    default:
+      return 'picture_as_pdf';
+  }
+}
 
 export const LibraryView: React.FC<{
   documents: Document[];
@@ -9,6 +22,7 @@ export const LibraryView: React.FC<{
   onOpenDoc: (id: string) => void;
   onDeleteDoc: (id: string) => void;
   onUpload: () => void;
+  onOpenPasteModal?: () => void;
   activeDoc: Document | null;
   progress: number;
   minutesLeft: number;
@@ -21,6 +35,7 @@ export const LibraryView: React.FC<{
   onOpenDoc,
   onDeleteDoc,
   onUpload,
+  onOpenPasteModal,
   activeDoc,
   progress,
   minutesLeft,
@@ -51,20 +66,30 @@ export const LibraryView: React.FC<{
             Your curated collection of documents, ready for reading or audio conversion.
           </p>
         </div>
-        <div className="self-start md:self-auto flex bg-surface-container-low rounded-full p-1 font-label text-xs">
-          {(['recent', 'az', 'size'] as const).map((k) => (
-            <button
-              key={k}
-              onClick={() => setSort(k)}
-              className={`px-4 py-2 rounded-full transition-colors ${
-                sort === k
-                  ? 'bg-surface-container-lowest text-on-surface shadow-ambient'
-                  : 'text-on-surface-variant hover:text-on-surface'
-              }`}
-            >
-              {k === 'recent' ? 'Recent' : k === 'az' ? 'A–Z' : 'Size'}
-            </button>
-          ))}
+        <div className="flex flex-wrap items-center gap-2 self-start md:self-auto">
+          <button
+            type="button"
+            onClick={() => onOpenPasteModal?.()}
+            className="px-4 py-2 rounded-full bg-surface-container-low hover:bg-surface-container text-on-surface font-label text-xs font-semibold flex items-center gap-1.5 transition-colors"
+          >
+            <Icon name="content_paste" className="text-[16px]" />
+            <span>Paste URL / Text</span>
+          </button>
+          <div className="flex bg-surface-container-low rounded-full p-1 font-label text-xs">
+            {(['recent', 'az', 'size'] as const).map((k) => (
+              <button
+                key={k}
+                onClick={() => setSort(k)}
+                className={`px-4 py-2 rounded-full transition-colors ${
+                  sort === k
+                    ? 'bg-surface-container-lowest text-on-surface shadow-ambient'
+                    : 'text-on-surface-variant hover:text-on-surface'
+                }`}
+              >
+                {k === 'recent' ? 'Recent' : k === 'az' ? 'A–Z' : 'Size'}
+              </button>
+            ))}
+          </div>
         </div>
       </div>
 
@@ -76,7 +101,7 @@ export const LibraryView: React.FC<{
                 <img src={activeDoc.thumbnail} alt="" className="w-full h-full object-cover" />
               ) : (
                 <div className="w-full h-full flex items-center justify-center text-on-surface-variant">
-                  <Icon name="picture_as_pdf" />
+                  <Icon name={sourceIcon(activeDoc.sourceType)} />
                 </div>
               )}
             </div>
@@ -86,7 +111,7 @@ export const LibraryView: React.FC<{
               Now Reading
             </span>
             <h3 className="text-2xl font-headline font-bold mt-2 leading-snug line-clamp-2 break-words">
-              {activeDoc.name}
+              {activeDoc.name.replace(/\.(pdf|epub)$/i, '')}
             </h3>
             <p className="text-on-surface-variant text-sm mt-2 leading-relaxed">
               {activeDoc.textChunks[0]?.slice(0, 180)}…
@@ -124,7 +149,7 @@ export const LibraryView: React.FC<{
         <div className="bg-surface-container-low rounded-2xl p-10 text-center">
           <h3 className="font-headline font-semibold text-lg">No document selected</h3>
           <p className="text-sm text-on-surface-variant mt-1 font-label">
-            Pick one from your uploads below, or add a new PDF.
+            Pick one from your uploads below, add a PDF or EPUB, or paste a web article.
           </p>
         </div>
       )}
@@ -147,7 +172,7 @@ export const LibraryView: React.FC<{
           <div className="col-span-full text-center py-8 text-on-surface-variant font-label text-sm">
             {trimmedQuery
               ? 'No documents match your search.'
-              : 'No documents yet — upload a PDF to get started.'}
+              : 'No documents yet — upload a PDF / EPUB or paste a URL / text to get started.'}
           </div>
         )}
         <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-4">
@@ -172,7 +197,7 @@ export const LibraryView: React.FC<{
                     <img src={doc.thumbnail} alt="" className="w-full h-full object-cover" />
                   ) : (
                     <div className="w-full h-full flex items-center justify-center text-on-surface-variant">
-                      <Icon name="picture_as_pdf" />
+                      <Icon name={sourceIcon(doc.sourceType)} />
                     </div>
                   )}
                   <div className="absolute inset-x-0 bottom-0 h-1 bg-surface-container-highest">
@@ -180,7 +205,7 @@ export const LibraryView: React.FC<{
                   </div>
                 </div>
                 <div className="text-sm font-medium line-clamp-2 pr-6 relative">
-                  {doc.name}
+                  {doc.name.replace(/\.(pdf|epub)$/i, '')}
                   <button
                     onClick={(e) => {
                       e.stopPropagation();
@@ -203,7 +228,15 @@ export const LibraryView: React.FC<{
             className="min-h-[180px] rounded-2xl bg-surface-container-low flex flex-col items-center justify-center text-on-surface-variant hover:bg-surface-container transition-colors font-label text-sm gap-2"
           >
             <Icon name="add_circle" className="text-[32px] text-secondary" />
-            Add New PDF
+            Add PDF / EPUB
+          </button>
+          <button
+            type="button"
+            onClick={() => onOpenPasteModal?.()}
+            className="min-h-[180px] rounded-2xl bg-surface-container-low flex flex-col items-center justify-center text-on-surface-variant hover:bg-surface-container transition-colors font-label text-sm gap-2"
+          >
+            <Icon name="content_paste" className="text-[32px] text-secondary" />
+            Paste URL / Text
           </button>
         </div>
       </div>

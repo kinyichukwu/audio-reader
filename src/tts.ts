@@ -21,62 +21,34 @@
  * interrupts) by letting the user play the output in their OS-native
  * audio app.
  */
-import { KokoroTTS, env as kokoroEnv } from 'kokoro-js';
-import { env as transformersEnv } from '@huggingface/transformers';
+import type { KokoroTTS } from 'kokoro-js';
 import { encodeWav as encodeWavBlob } from './audio';
 import { apiUrl, isJsonResponse } from './api';
 
-/* -------- Self-hosted model delivery --------
- * We serve the Kokoro ONNX + tokenizer + config from our own origin
- * (public/models/onnx-community/Kokoro-82M-v1.0-ONNX/...) instead of
- * letting transformers.js hit huggingface.co. Three reasons:
- *   1. Privacy: no third-party request on first play — the app's claim of
- *      "runs locally on your machine" stays true.
- *   2. Reliability: immune to HF CDN outages, rate limits, or region
- *      blocks. Deployments are fully self-contained.
- *   3. Versioning: the exact weights a user receives are pinned to
- *      whatever we shipped — no silent upstream model changes.
- *
- * IndexedDB caching still kicks in transparently; subsequent loads
- * don't re-download from our origin either.
- */
-// ORT wasm — local copy in public/ort/. cdnjs historically 404s on the
-// .mjs loader modules that recent onnxruntime-web requires.
-kokoroEnv.wasmPaths = '/ort/';
-
-// Resolve transformers.js's fetches to our own origin. With remoteHost =
-// '/models/' and remotePathTemplate = '{model}/', a request for model id
-// `onnx-community/Kokoro-82M-v1.0-ONNX` with file `onnx/model_quantized.onnx`
-// becomes `/models/onnx-community/Kokoro-82M-v1.0-ONNX/onnx/model_quantized.onnx`.
-transformersEnv.remoteHost = '/models/';
-transformersEnv.remotePathTemplate = '{model}/';
-// We still use the browser (IndexedDB) cache to avoid repeat downloads.
-transformersEnv.useBrowserCache = true;
-// `allowLocalModels` is a Node-only concept (filesystem paths); keep off.
-transformersEnv.allowLocalModels = false;
-
 /* -------- fetch() interceptor for kokoro-js voice files --------
- * kokoro-js bakes in a hardcoded huggingface.co URL for its 14 voice .bin
+ * kokoro-js bakes in a hardcoded huggingface.co URL for its voice .bin
  * style embeddings (see node_modules/kokoro-js/dist/kokoro.js — the loader
  * does NOT honor transformers.js's env.remoteHost). Left alone, that's a
  * third-party request on first play, which contradicts the "runs locally"
  * promise the UI makes.
  *
- * We monkey-patch fetch() at module init so any request that matches the
- * HF voice URL pattern gets rewritten to our own origin. The voice files
- * live in public/models/onnx-community/Kokoro-82M-v1.0-ONNX/voices/ and
- * are shipped with the app bundle (~510 KB each, 14 MB total for 28 voices).
+ * Keep this pure (zero external imports) so module init does not pull
+ * kokoro-js or @huggingface/transformers into the initial JS bundle.
  *
  * kokoro-js also stores fetched voices in a CacheStorage bucket keyed by
  * the request URL (caches.open("kokoro-voices")) — after the first rewrite
  * the file gets cached under our own origin URL, so subsequent loads don't
  * hit the network at all.
  */
-if (typeof window !== 'undefined' && typeof window.fetch === 'function') {
+export function installHfVoiceFetchInterceptor(): void {
+  if (typeof window === 'undefined' || typeof window.fetch !== 'function') return;
+  const currentFetch = window.fetch as typeof fetch & { __aaHfVoicePatched?: boolean };
+  if (currentFetch.__aaHfVoicePatched) return;
+
   const HF_VOICE_RE =
     /^https?:\/\/huggingface\.co\/onnx-community\/Kokoro-82M-v1\.0-ONNX\/resolve\/main\/voices\/([A-Za-z0-9_-]+\.bin)$/;
-  const originalFetch = window.fetch.bind(window);
-  window.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+  const originalFetch = currentFetch.bind(window);
+  const patchedFetch = ((input: RequestInfo | URL, init?: RequestInit) => {
     try {
       const url =
         typeof input === 'string'
@@ -93,7 +65,42 @@ if (typeof window !== 'undefined' && typeof window.fetch === 'function') {
       /* fall through to original fetch */
     }
     return originalFetch(input, init);
-  }) as typeof fetch;
+  }) as typeof fetch & { __aaHfVoicePatched?: boolean };
+  patchedFetch.__aaHfVoicePatched = true;
+  window.fetch = patchedFetch;
+}
+
+/**
+ * Dynamically import kokoro-js and @huggingface/transformers ONLY when
+ * entering the browser-fallback path, keeping the initial entry bundle small
+ * when the local Node server is available.
+ *
+ * Self-hosted model delivery:
+ *   1. Privacy: no third-party request on first play.
+ *   2. Reliability: immune to HF CDN outages or rate limits.
+ *   3. Versioning: weights are pinned to what ships under public/models/.
+ */
+async function loadBrowserKokoroDeps(): Promise<{ KokoroTTS: typeof KokoroTTS }> {
+  installHfVoiceFetchInterceptor();
+  const [{ KokoroTTS: KokoroTTSClass, env: kokoroEnv }, { env: transformersEnv }] =
+    await Promise.all([import('kokoro-js'), import('@huggingface/transformers')]);
+
+  // ORT wasm — local copy in public/ort/. cdnjs historically 404s on the
+  // .mjs loader modules that recent onnxruntime-web requires.
+  kokoroEnv.wasmPaths = '/ort/';
+
+  // Resolve transformers.js's fetches to our own origin. With remoteHost =
+  // '/models/' and remotePathTemplate = '{model}/', a request for model id
+  // `onnx-community/Kokoro-82M-v1.0-ONNX` with file `onnx/model_quantized.onnx`
+  // becomes `/models/onnx-community/Kokoro-82M-v1.0-ONNX/onnx/model_quantized.onnx`.
+  transformersEnv.remoteHost = '/models/';
+  transformersEnv.remotePathTemplate = '{model}/';
+  // Still use the browser (IndexedDB) cache to avoid repeat downloads.
+  transformersEnv.useBrowserCache = true;
+  // `allowLocalModels` is a Node-only concept (filesystem paths); keep off.
+  transformersEnv.allowLocalModels = false;
+
+  return { KokoroTTS: KokoroTTSClass };
 }
 
 export type ModelStatus = 'idle' | 'initializing' | 'ready' | 'error';
@@ -295,6 +302,15 @@ function detectDevice(): 'webgpu' | 'wasm' {
   return 'wasm';
 }
 
+export const MIN_SPEED = 0.5;
+export const MAX_SPEED = 2.5;
+
+/** Clamp speech rate to the supported Kokoro speed range [0.5, 2.5]. */
+export function clampSpeed(speed?: number): number {
+  if (typeof speed !== 'number' || !Number.isFinite(speed)) return 1;
+  return Math.min(MAX_SPEED, Math.max(MIN_SPEED, speed));
+}
+
 /** Returns a known Kokoro voice id — falls back to default if unrecognised. */
 export function normalizeVoiceId(voiceId: string | undefined | null): VoiceId {
   if (!voiceId) return DEFAULT_VOICE_ID;
@@ -413,7 +429,8 @@ export class TTSEngine {
         // does involve pulling weights into the browser.
         this._setStatus('initializing');
 
-        const tts = await KokoroTTS.from_pretrained(MODEL_ID, {
+        const { KokoroTTS: KokoroTTSClass } = await loadBrowserKokoroDeps();
+        const tts = await KokoroTTSClass.from_pretrained(MODEL_ID, {
           dtype: DEFAULT_DTYPE,
           device: detectDevice(),
           progress_callback: (p: {
@@ -471,11 +488,12 @@ export class TTSEngine {
    * `stream()` — it emits chunks so we can show progress and avoid
    * holding a multi-minute Float32Array in RAM all at once.
    */
-  async generate(text: string, voiceId?: VoiceId): Promise<Blob> {
+  async generate(text: string, voiceId?: VoiceId, speed?: number): Promise<Blob> {
     if (this.status !== 'ready') {
       throw new Error('TTS engine is not ready. Call loadModel() first.');
     }
     const voice = (voiceId ?? this.currentVoiceId) as string;
+    const resolvedSpeed = clampSpeed(speed);
 
     if (this.serverHealth) {
       // Server returns raw Float32 PCM + sample rate header. Wrap in a
@@ -484,7 +502,7 @@ export class TTSEngine {
       const res = await fetch(apiUrl('/api/generate'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ text, voice }),
+        body: JSON.stringify({ text, voice, speed: resolvedSpeed }),
       });
       if (!res.ok) throw new Error(`Server /api/generate failed: ${res.status}`);
       const sampleRate = parseInt(res.headers.get('X-Sample-Rate') || '24000', 10);
@@ -499,7 +517,7 @@ export class TTSEngine {
     type KokoroVoiceKey = Parameters<KokoroTTS['generate']>[1] extends { voice?: infer V } | undefined ? V : string;
     const raw = await this.tts.generate(text, {
       voice: voice as KokoroVoiceKey,
-      speed: 1,
+      speed: resolvedSpeed,
     });
     return raw.toBlob();
   }
@@ -517,18 +535,20 @@ export class TTSEngine {
     text: string,
     voiceId?: VoiceId,
     onCancel?: () => boolean,
+    speed?: number,
   ): AsyncGenerator<{ pcm: Float32Array; sampleRate: number; sentence: string }> {
     if (this.status !== 'ready') {
       throw new Error('TTS engine is not ready. Call loadModel() first.');
     }
     const voice = (voiceId ?? this.currentVoiceId) as string;
+    const resolvedSpeed = clampSpeed(speed);
 
     if (this.serverHealth) {
       const ctl = new AbortController();
       const res = await fetch(apiUrl('/api/stream'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ text, voice }),
+        body: JSON.stringify({ text, voice, speed: resolvedSpeed }),
         signal: ctl.signal,
       });
       if (!res.ok || !res.body) {
@@ -555,7 +575,7 @@ export class TTSEngine {
     type KokoroStreamVoiceKey = Parameters<KokoroTTS['stream']>[1] extends { voice?: infer V } | undefined ? V : string;
     for await (const { text: sentence, audio } of this.tts.stream(text, {
       voice: voice as KokoroStreamVoiceKey,
-      speed: 1,
+      speed: resolvedSpeed,
     })) {
       if (onCancel?.()) break;
       yield { pcm: audio.audio, sampleRate: audio.sampling_rate, sentence };

@@ -41,10 +41,12 @@ export const Sidebar: React.FC<{
       <button
         onClick={onUpload}
         disabled={uploadBusy}
+        aria-label="Upload PDF or EPUB"
+        title="Upload PDF or EPUB"
         className="w-full py-3 bg-primary-gradient text-on-primary rounded-full font-semibold font-label shadow-ambient hover:scale-[.98] active:scale-[.96] transition-transform disabled:opacity-60 flex items-center justify-center gap-2"
       >
         <Icon name="upload" className="text-[18px]" />
-        {uploadBusy ? 'Processing…' : 'Upload PDF'}
+        {uploadBusy ? 'Processing…' : 'Upload PDF / EPUB'}
       </button>
     </div>
   </aside>
@@ -134,7 +136,8 @@ export const TopBar: React.FC<{
     <button
       onClick={onUpload}
       disabled={uploadBusy}
-      aria-label="Upload PDF"
+      aria-label="Upload PDF or EPUB"
+      title="Upload PDF or EPUB"
       className="md:hidden w-10 h-10 rounded-full bg-primary-gradient text-on-primary flex items-center justify-center shadow-ambient active:scale-95 transition-transform disabled:opacity-60"
     >
       <Icon name={uploadBusy ? 'hourglass_top' : 'upload'} className="text-[20px]" />

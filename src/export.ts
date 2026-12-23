@@ -20,19 +20,9 @@
  */
 import { TTSEngine, normalizeVoiceId, KOKORO_SAMPLE_RATE, type VoiceId } from './tts';
 import { encodeWavFromChunks, downloadBlob, filenameFromPdfName } from './audio';
+import type { ExportProgress } from './types';
 
-export interface ExportProgress {
-  /** Sentences completed so far. */
-  done: number;
-  /** Best-estimate total sentence count (pre-flight from text chunks). */
-  total: number;
-  /** 0–1 */
-  fraction: number;
-  /** The most recent sentence synthesized — useful for "now reading:" UI. */
-  currentText?: string;
-  /** Cumulative audio seconds generated — shows projected file length. */
-  audioSeconds: number;
-}
+export type { ExportProgress };
 
 export interface ExportResult {
   /** Finished WAV blob. */
@@ -62,6 +52,8 @@ export interface ExportOptions {
   pdfName: string;
   /** Voice to synthesize with. Defaults to engine's current voice. */
   voiceId?: VoiceId;
+  /** Native Kokoro synthesis speed [0.5, 2.5]. */
+  speed?: number;
   /** Called after every sentence. */
   onProgress?: (p: ExportProgress) => void;
   /** Polled between sentences; return true to stop early. */
@@ -83,6 +75,7 @@ export async function exportDocumentAudio(opts: ExportOptions): Promise<ExportRe
     textChunks,
     pdfName,
     voiceId,
+    speed,
     onProgress,
     isCancelled,
     sentenceGapMs = 150,
@@ -105,6 +98,7 @@ export async function exportDocumentAudio(opts: ExportOptions): Promise<ExportRe
   let audioSamples = 0;
   let done = 0;
   let cancelled = false;
+  const startedAt = Date.now();
 
   let streamError: string | undefined;
 
@@ -113,10 +107,19 @@ export async function exportDocumentAudio(opts: ExportOptions): Promise<ExportRe
       text,
       resolvedVoice,
       isCancelled,
+      speed,
     )) {
       pcmChunks.push(pcm);
       audioSamples += pcm.length;
       done += 1;
+
+      let etaSeconds: number | undefined;
+      if (done >= 2 && done < total) {
+        const elapsedSec = (Date.now() - startedAt) / 1000;
+        if (elapsedSec > 0) {
+          etaSeconds = Math.max(1, Math.round((elapsedSec / done) * (total - done)));
+        }
+      }
 
       onProgress?.({
         done,
@@ -124,6 +127,7 @@ export async function exportDocumentAudio(opts: ExportOptions): Promise<ExportRe
         fraction: Math.min(1, done / total),
         currentText: sentence,
         audioSeconds: audioSamples / KOKORO_SAMPLE_RATE,
+        etaSeconds,
       });
 
       if (isCancelled?.()) { cancelled = true; break; }

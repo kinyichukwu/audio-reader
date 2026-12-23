@@ -17,6 +17,7 @@ import { resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { FAST_SAMPLE_RATE } from './fast-tts.js';
 import { SERVER_DIR } from './config.js';
+import { clampSpeed } from './text.js';
 
 export function createWorkerPool({ workerCount, dtype, ortThreads, disableMlx = false }) {
   const workers = [];
@@ -35,8 +36,13 @@ export function createWorkerPool({ workerCount, dtype, ortThreads, disableMlx = 
         mlxWorker.busy = true;
         mlxWorker.pending = { id: job.id, resolve: job.resolve, reject: job.reject };
         mlxWorker.child.stdin.write(
-          JSON.stringify({ id: job.id, text: job.text, voice: job.voice, outPath: job.outPath }) +
-            '\n',
+          JSON.stringify({
+            id: job.id,
+            text: job.text,
+            voice: job.voice,
+            speed: job.speed,
+            outPath: job.outPath,
+          }) + '\n',
         );
       }
     }
@@ -45,7 +51,7 @@ export function createWorkerPool({ workerCount, dtype, ortThreads, disableMlx = 
       const slot = idle.shift();
       const job = priorityQueue.length ? priorityQueue.shift() : bulkQueue.shift();
       slot.pending = { id: job.id, resolve: job.resolve, reject: job.reject };
-      slot.child.send({ id: job.id, text: job.text, voice: job.voice });
+      slot.child.send({ id: job.id, text: job.text, voice: job.voice, speed: job.speed });
     }
   }
 
@@ -161,13 +167,14 @@ export function createWorkerPool({ workerCount, dtype, ortThreads, disableMlx = 
     });
   }
 
-  function submit(text, voice, { priority = false, owner = null, outPath = null } = {}) {
+  function submit(text, voice, { priority = false, owner = null, outPath = null, speed = 1 } = {}) {
     return new Promise((resolvePromise, rejectPromise) => {
       const target = priority ? priorityQueue : bulkQueue;
       target.push({
         id: nextTaskId++,
         text,
         voice,
+        speed: clampSpeed(speed, 1),
         owner,
         outPath,
         resolve: resolvePromise,

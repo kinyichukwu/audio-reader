@@ -34,11 +34,14 @@ import {
   getLanIp,
   preflight,
 } from './config.js';
+import { createAnnotationsRouter } from './annotations-router.js';
 import { detectCapabilities } from './fast-tts.js';
+import { createIngestRouter } from './ingest-router.js';
 import { createJobsService } from './jobs-service.js';
 import { createLibraryRouter } from './library-router.js';
+import { createPodcastRouter } from './podcast-router.js';
 import { createStore } from './store.js';
-import { splitSentences } from './text.js';
+import { clampSpeed, splitSentences } from './text.js';
 import { createWorkerPool } from './worker-pool.js';
 
 env.allowRemoteModels = false;
@@ -110,15 +113,19 @@ app.post('/api/generate', async (req, res) => {
       res.set('Retry-After', '5');
       return res.status(503).json({ error: 'Worker pool is still warming.' });
     }
-    const { text, voice = 'af_heart' } = req.body || {};
+    const { text, voice = 'af_heart', speed = 1 } = req.body || {};
     if (!text || typeof text !== 'string') {
       return res.status(400).json({ error: 'Field "text" (string) is required.' });
     }
+    const resolvedSpeed = clampSpeed(speed, 1);
 
     const preview = text.replace(/\s+/g, ' ').slice(0, 40);
-    console.log(`[server] generate voice=${voice} "${preview}…"`);
+    console.log(`[server] generate voice=${voice} speed=${resolvedSpeed} "${preview}…"`);
 
-    const { pcm, sampleRate } = await pool.submit(text, voice, { priority: true });
+    const { pcm, sampleRate } = await pool.submit(text, voice, {
+      priority: true,
+      speed: resolvedSpeed,
+    });
     const buffer = Buffer.from(pcm.buffer, pcm.byteOffset, pcm.byteLength);
 
     res.set('Content-Type', 'application/octet-stream');
@@ -137,10 +144,11 @@ app.post('/api/stream', async (req, res) => {
       res.set('Retry-After', '5');
       return res.status(503).json({ error: 'Worker pool is still warming.' });
     }
-    const { text, voice = 'af_heart' } = req.body || {};
+    const { text, voice = 'af_heart', speed = 1 } = req.body || {};
     if (!text || typeof text !== 'string') {
       return res.status(400).json({ error: 'Field "text" (string) is required.' });
     }
+    const resolvedSpeed = clampSpeed(speed, 1);
 
     res.set('Content-Type', 'application/octet-stream');
     res.set('X-Stream-Format', 'kokoro-v1');
@@ -153,7 +161,9 @@ app.post('/api/stream', async (req, res) => {
 
     const sentences = splitSentences(text);
     const preview = text.replace(/\s+/g, ' ').slice(0, 40);
-    console.log(`[server] stream voice=${voice} sentences=${sentences.length} "${preview}…"`);
+    console.log(
+      `[server] stream voice=${voice} speed=${resolvedSpeed} sentences=${sentences.length} "${preview}…"`,
+    );
 
     const streamOwner = pool.nextOwnerTag('stream');
     let cancelled = false;
@@ -163,7 +173,11 @@ app.post('/api/stream', async (req, res) => {
     });
 
     const results = sentences.map((s) => {
-      const promise = pool.submit(s, voice, { priority: true, owner: streamOwner });
+      const promise = pool.submit(s, voice, {
+        priority: true,
+        owner: streamOwner,
+        speed: resolvedSpeed,
+      });
       promise.catch(() => {});
       return { sentence: s, promise };
     });
@@ -209,6 +223,16 @@ app.post('/api/stream', async (req, res) => {
 
 app.use('/api/jobs', jobsService.router);
 app.use('/api/library', createLibraryRouter(store));
+app.use('/api/annotations', createAnnotationsRouter(store));
+app.use('/api/ingest-url', createIngestRouter());
+app.use(
+  '/api/podcast.xml',
+  createPodcastRouter({
+    jobsService,
+    getCapabilities: () => capabilities,
+    port: PORT,
+  }),
+);
 
 // Unknown /api/* routes always return JSON 404 (never fall through to SPA HTML).
 app.use('/api', (_req, res) => {

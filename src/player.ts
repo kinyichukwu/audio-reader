@@ -21,13 +21,10 @@
  * scheduled before N has finished, the two play back-to-back with
  * sample-accurate continuity (zero gap).
  *
- * Speed changes take effect immediately on the live source via
- * `playbackRate.setTargetAtTime`; scheduled-but-not-yet-started sources
- * pick up the new rate on their creation. Note: AudioBufferSourceNode's
- * playbackRate is a varispeed — it shifts pitch along with speed. For
- * audiobook-style listening at 1.25x–1.5x this is barely noticeable and
- * far preferable to iOS's warbled time-stretch; at 2x there is an audible
- * pitch rise, which we document to the user.
+ * Playback rate: always plays at native `playbackRate = 1`. Speed
+ * adjustments are synthesized directly by Kokoro (`tts.generate(..., { speed })`
+ * and MLX `speed=`) rather than varispeed-resampling in Web Audio,
+ * eliminating pitch distortion ("chipmunk" voices) at 1.5x–2.5x.
  */
 
 export interface PlayHandle {
@@ -44,7 +41,6 @@ export class WebAudioPlayer {
   private gain: GainNode | null = null;
   private scheduled = new Set<AudioBufferSourceNode>();
   private nextStart = 0;
-  private rate = 1;
   private unlocked = false;
 
   /**
@@ -114,12 +110,14 @@ export class WebAudioPlayer {
     const ctx = await this.ensureContext();
     const source = ctx.createBufferSource();
     source.buffer = buffer;
-    source.playbackRate.value = this.rate;
+    // Always keep AudioBufferSourceNode playbackRate at 1: speed is baked
+    // into Kokoro's synthesis output so faster reading never shifts pitch.
+    source.playbackRate.value = 1;
     source.connect(this.gain!);
 
     const now = ctx.currentTime;
     const startAt = Math.max(now, this.nextStart);
-    const endAt = startAt + buffer.duration / this.rate;
+    const endAt = startAt + buffer.duration;
 
     source.start(startAt);
     this.scheduled.add(source);
@@ -155,22 +153,16 @@ export class WebAudioPlayer {
   }
 
   /**
-   * Live speed change. Ramps over 20 ms to avoid a click. Affects both
-   * the currently-playing source and the scheduled-but-not-started ones.
-   * Also compresses/expands `nextStart` to keep gapless scheduling aligned
-   * to the new rate.
+   * Kept for public API compatibility. Playback rate on AudioBufferSourceNode
+   * is always pinned to 1 because Kokoro synthesizes speech natively at the
+   * requested speed without varispeed pitch distortion.
    */
-  setRate(rate: number): void {
-    this.rate = rate;
-    if (!this.ctx) return;
-    const t = this.ctx.currentTime;
-    for (const s of this.scheduled) {
-      try { s.playbackRate.setTargetAtTime(rate, t, 0.02); } catch { /* ignore */ }
-    }
+  setRate(_rate: number): void {
+    // Intentional no-op: pitch-free speed is handled at TTS synthesis time.
   }
 
   getRate(): number {
-    return this.rate;
+    return 1;
   }
 
   /**

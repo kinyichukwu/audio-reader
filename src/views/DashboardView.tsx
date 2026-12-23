@@ -1,14 +1,29 @@
 import React from 'react';
 import type { InstallState } from '../install';
+import type { JobRecord } from '../jobs';
 import {
   estimateMinutes,
   formatRelative,
   type Document,
+  type DocumentSourceType,
   type VoiceOption,
 } from '../types';
 import { Icon } from '../components/Icon';
 import { InstallPromptCard } from '../components/InstallPromptCard';
 import { JobsPanel } from '../components/JobsPanel';
+
+function sourceIcon(sourceType?: DocumentSourceType): string {
+  switch (sourceType) {
+    case 'epub':
+      return 'menu_book';
+    case 'url':
+      return 'language';
+    case 'text':
+      return 'article';
+    default:
+      return 'picture_as_pdf';
+  }
+}
 
 export const DashboardView: React.FC<{
   documents: Document[];
@@ -27,6 +42,9 @@ export const DashboardView: React.FC<{
   install: InstallState | null;
   installDismissed: boolean;
   onDismissInstall: () => void;
+  onOpenPasteModal?: () => void;
+  onPlayJob?: (job: JobRecord) => void;
+  lanUrl?: string | null;
 }> = ({
   documents,
   totalListenedMin,
@@ -44,6 +62,9 @@ export const DashboardView: React.FC<{
   install,
   installDismissed,
   onDismissInstall,
+  onOpenPasteModal,
+  onPlayJob,
+  lanUrl,
 }) => {
   const weeklyGoalH = 20;
   const listenedH = Math.min(weeklyGoalH, totalListenedMin / 60);
@@ -84,17 +105,25 @@ export const DashboardView: React.FC<{
             Architect your auditory experience
           </h3>
           <p className="text-sm text-on-surface-variant mt-1">
-            <span className="hidden md:inline">Drag and drop your PDF here, or </span>
+            <span className="hidden md:inline">Drag and drop your PDF or EPUB here, or </span>
             <span className="md:hidden">Tap </span>
-            select a file below. Max 50MB.
+            select a file or paste a web article / text below. Max 50MB.
           </p>
-          <div className="flex gap-3 mt-6">
+          <div className="flex flex-wrap justify-center gap-3 mt-6">
             <button
               onClick={onUpload}
               className="px-5 py-2.5 bg-secondary text-on-secondary rounded-full font-label text-sm font-semibold flex items-center gap-2 hover:scale-[.98] transition-transform"
             >
               <Icon name="cloud_upload" className="text-[18px]" />
-              Select Files
+              Select PDF / EPUB
+            </button>
+            <button
+              type="button"
+              onClick={() => onOpenPasteModal?.()}
+              className="px-5 py-2.5 bg-surface-container-lowest text-on-surface rounded-full font-label text-sm font-semibold flex items-center gap-2 hover:bg-surface-container transition-colors shadow-ambient"
+            >
+              <Icon name="content_paste" className="text-[18px]" />
+              Paste URL / Text
             </button>
             <button
               onClick={onBrowseLibrary}
@@ -105,7 +134,7 @@ export const DashboardView: React.FC<{
           </div>
         </div>
 
-        <JobsPanel />
+        <JobsPanel compact onPlayJob={onPlayJob} lanUrl={lanUrl} />
 
         <div>
           <div className="flex items-center justify-between mb-4">
@@ -136,11 +165,11 @@ export const DashboardView: React.FC<{
                       {doc.thumbnail ? (
                         <img src={doc.thumbnail} alt="" className="w-full h-full object-cover" />
                       ) : (
-                        <Icon name="picture_as_pdf" className="text-on-surface-variant" />
+                        <Icon name={sourceIcon(doc.sourceType)} className="text-on-surface-variant" />
                       )}
                     </div>
                     <div className="flex-1 min-w-0">
-                      <div className="font-medium truncate">{doc.name}</div>
+                      <div className="font-medium truncate">{doc.name.replace(/\.(pdf|epub)$/i, '')}</div>
                       <div className="text-xs text-on-surface-variant font-label mt-1">
                         Added {formatRelative(doc.addedAt)} • {minsLeft} min left • {pct}% read
                       </div>

@@ -54,6 +54,12 @@ vi.mock('../audio', () => ({
 
 type TTSModule = typeof import('../tts');
 let ttsModule: TTSModule;
+let kokoroFactoryCalls = 0;
+let transformersFactoryCalls = 0;
+let mockFakeTTS: {
+  generate: ReturnType<typeof vi.fn>;
+  stream: ReturnType<typeof vi.fn>;
+};
 
 /* ------------------------------------------------------------------ */
 /* Health response factories                                             */
@@ -73,16 +79,20 @@ function makeHealthOk(): Response {
 beforeEach(async () => {
   // Fresh module registry so serverHealthPromise is reset
   vi.resetModules();
+  kokoroFactoryCalls = 0;
+  transformersFactoryCalls = 0;
+
+  mockFakeTTS = {
+    generate: vi.fn().mockResolvedValue({ toBlob: () => new Blob() }),
+    stream: vi.fn().mockReturnValue((async function* () {})()),
+  };
 
   // Re-apply mocks after reset (doMock is not hoisted, applied before import)
   vi.doMock('kokoro-js', () => {
-    const fakeTTS = {
-      generate: vi.fn().mockResolvedValue({ toBlob: () => new Blob() }),
-      stream: vi.fn().mockReturnValue((async function* () {})()),
-    };
+    kokoroFactoryCalls += 1;
     return {
       KokoroTTS: {
-        from_pretrained: vi.fn().mockResolvedValue(fakeTTS),
+        from_pretrained: vi.fn().mockResolvedValue(mockFakeTTS),
       },
       env: {
         wasmPaths: '',
@@ -90,14 +100,17 @@ beforeEach(async () => {
     };
   });
 
-  vi.doMock('@huggingface/transformers', () => ({
-    env: {
-      remoteHost: '',
-      remotePathTemplate: '',
-      useBrowserCache: false,
-      allowLocalModels: false,
-    },
-  }));
+  vi.doMock('@huggingface/transformers', () => {
+    transformersFactoryCalls += 1;
+    return {
+      env: {
+        remoteHost: '',
+        remotePathTemplate: '',
+        useBrowserCache: false,
+        allowLocalModels: false,
+      },
+    };
+  });
 
   vi.doMock('../audio', () => ({
     encodeWav: vi.fn().mockReturnValue(new Blob()),
@@ -240,5 +253,152 @@ describe('TTSEngine backend mode', () => {
     expect(fetchMock.mock.calls[0][0]).toBe('/api/health');
     expect(engine.isServerBacked()).toBe(false);
     expect(engine.getStatus()).toBe('ready');
+  });
+
+  /* 8. Lazy dynamic import: kokoro-js & transformers are NOT imported until browser fallback */
+  it('defers importing kokoro-js and @huggingface/transformers until browser fallback triggers', async () => {
+    // Importing src/tts.ts itself must not load browser ML deps
+    expect(kokoroFactoryCalls).toBe(0);
+    expect(transformersFactoryCalls).toBe(0);
+
+    // Server-backed loadModel must also NOT import browser ML deps
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(makeHealthOk()));
+    const engine = ttsModule.TTSEngine.getInstance();
+    await engine.loadModel();
+
+    expect(engine.isServerBacked()).toBe(true);
+    expect(kokoroFactoryCalls).toBe(0);
+    expect(transformersFactoryCalls).toBe(0);
+
+    // Browser fallback triggers dynamic import once
+    engine.reset();
+    const browserEngine = ttsModule.TTSEngine.getInstance();
+    browserEngine.setMode('browser');
+    await browserEngine.loadModel();
+
+    expect(kokoroFactoryCalls).toBe(1);
+    expect(transformersFactoryCalls).toBe(1);
+  });
+
+  /* 9. Speed parameter forwarded to tts.generate and tts.stream in browser mode */
+  it('forwards clamped speed to kokoro tts.generate and tts.stream in browser mode', async () => {
+    const engine = ttsModule.TTSEngine.getInstance();
+    engine.setMode('browser');
+    await engine.loadModel('af_heart');
+
+    await engine.generate('Hello fast world.', 'am_michael', 1.75);
+    expect(mockFakeTTS.generate).toHaveBeenCalledWith('Hello fast world.', {
+      voice: 'am_michael',
+      speed: 1.75,
+    });
+
+    // Clamping check (> 2.5 -> 2.5, < 0.5 -> 0.5)
+    await engine.generate('Too fast.', 'af_heart', 4.0);
+    expect(mockFakeTTS.generate).toHaveBeenLastCalledWith('Too fast.', {
+      voice: 'af_heart',
+      speed: 2.5,
+    });
+
+    for await (const _chunk of engine.stream('Stream test.', 'bf_emma', undefined, 0.25)) {
+      // drain
+    }
+    expect(mockFakeTTS.stream).toHaveBeenCalledWith('Stream test.', {
+      voice: 'bf_emma',
+      speed: 0.5,
+    });
+  });
+
+  /* 10. Speed parameter forwarded to /api/generate and /api/stream in server mode */
+  it('forwards speed to POST /api/generate and POST /api/stream in server mode', async () => {
+    const streamBytes = new Uint8Array(4);
+    new DataView(streamBytes.buffer).setUint32(0, 24000, false);
+
+    const fetchMock = vi.fn().mockImplementation(async (url: unknown) => {
+      const u = String(url);
+      if (u === '/api/health') return makeHealthOk();
+      if (u === '/api/generate') {
+        return new Response(new Float32Array([0, 0.1]).buffer, {
+          status: 200,
+          headers: { 'X-Sample-Rate': '24000' },
+        });
+      }
+      if (u === '/api/stream') {
+        return new Response(streamBytes, { status: 200 });
+      }
+      throw new Error(`Unexpected URL: ${u}`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const engine = ttsModule.TTSEngine.getInstance();
+    await engine.loadModel('af_heart');
+
+    await engine.generate('Server speed test.', 'af_bella', 1.5);
+    const genCall = fetchMock.mock.calls.find(([url]) => url === '/api/generate');
+    expect(genCall).toBeDefined();
+    expect(JSON.parse(String((genCall![1] as RequestInit).body))).toEqual({
+      text: 'Server speed test.',
+      voice: 'af_bella',
+      speed: 1.5,
+    });
+
+    for await (const _chunk of engine.stream('Server stream.', 'bm_fable', undefined, 2.0)) {
+      // drain
+    }
+    const streamCall = fetchMock.mock.calls.find(([url]) => url === '/api/stream');
+    expect(streamCall).toBeDefined();
+    expect(JSON.parse(String((streamCall![1] as RequestInit).body))).toEqual({
+      text: 'Server stream.',
+      voice: 'bm_fable',
+      speed: 2,
+    });
+  });
+
+  /* 11. WebAudioPlayer keeps AudioBufferSourceNode playbackRate pinned to 1 */
+  it('WebAudioPlayer keeps AudioBufferSourceNode playbackRate at 1 even when setRate() is called', async () => {
+    const createdSources: Array<{
+      buffer: AudioBuffer | null;
+      playbackRate: { value: number };
+      onended: (() => void) | null;
+      connect: ReturnType<typeof vi.fn>;
+      start: ReturnType<typeof vi.fn>;
+      stop: ReturnType<typeof vi.fn>;
+      disconnect: ReturnType<typeof vi.fn>;
+    }> = [];
+
+    class FakeAudioContext {
+      state = 'running';
+      currentTime = 0;
+      destination = {};
+      createGain() {
+        return { gain: { value: 1 }, connect: vi.fn() };
+      }
+      createBufferSource() {
+        const src = {
+          buffer: null,
+          playbackRate: { value: 1 },
+          onended: null,
+          connect: vi.fn(),
+          start: vi.fn(),
+          stop: vi.fn(),
+          disconnect: vi.fn(),
+        };
+        createdSources.push(src);
+        return src;
+      }
+      resume() {
+        return Promise.resolve();
+      }
+    }
+
+    vi.stubGlobal('AudioContext', FakeAudioContext);
+    const { WebAudioPlayer } = await import('../player');
+    const player = new WebAudioPlayer();
+    player.setRate(1.75);
+    expect(player.getRate()).toBe(1);
+
+    const fakeBuffer = { duration: 1.2 } as AudioBuffer;
+    await player.play(fakeBuffer);
+    expect(createdSources).toHaveLength(1);
+    expect(createdSources[0].playbackRate.value).toBe(1);
   });
 });

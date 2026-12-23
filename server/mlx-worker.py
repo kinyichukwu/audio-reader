@@ -78,6 +78,10 @@ def main() -> None:
         text = req.get("text", "")
         voice = req.get("voice", "af_heart")
         out_path = req.get("outPath")
+        try:
+            speed = max(0.5, min(2.5, float(req.get("speed", 1.0))))
+        except (TypeError, ValueError):
+            speed = 1.0
 
         try:
             parts = []
@@ -86,7 +90,7 @@ def main() -> None:
                 for res in model.generate(
                     text=text,
                     voice=voice,
-                    speed=1.0,
+                    speed=speed,
                     lang_code=lang_for_voice(voice),
                 ):
                     arr = np.asarray(res.audio, dtype=np.float32).reshape(-1)
@@ -100,8 +104,10 @@ def main() -> None:
             pcm_bytes = float32_to_int16_bytes(audio)
 
             if out_path:
-                with open(out_path, "wb") as f:
+                tmp_path = out_path + ".tmp"
+                with open(tmp_path, "wb") as f:
                     f.write(pcm_bytes)
+                os.replace(tmp_path, out_path)
 
             emit(
                 {

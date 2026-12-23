@@ -46,6 +46,11 @@ export function useAudioPlayback({
   const currentHandleRef = useRef<PlayHandle | null>(null);
   const isPlayingRef = useRef(false);
   const voiceRef = useRef(settings.voice);
+  const speedRef = useRef(settings.speed);
+  const prevSpeedRef = useRef(settings.speed);
+  const currentIndexRef = useRef(currentIndex);
+  currentIndexRef.current = currentIndex;
+  const speedDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const activeGenerationId = useRef(0);
   const resumeAfterVoiceChangeRef = useRef(false);
 
@@ -117,40 +122,63 @@ export function useAudioPlayback({
     playerRef.current?.stopAll();
   }, []);
 
-  // Sync live speed & clear sentence caches on voice change.
+  // Clear sentence caches on voice change.
   useEffect(() => {
-    playerRef.current?.setRate(settings.speed);
     if (voiceRef.current !== settings.voice) {
       voiceRef.current = settings.voice;
       clearCaches();
     }
-  }, [settings.speed, settings.voice, clearCaches]);
+  }, [settings.voice, clearCaches]);
 
   // Drop sentence audio caches when switching documents to keep RAM bounded.
   useEffect(() => {
     clearCaches();
   }, [activeDocId, clearCaches]);
 
-  // Keep MediaSession metadata synced for lock-screen & Bluetooth controls.
-  useEffect(() => {
+  const mediaMetaRef = useRef({
+    name: activeDoc?.name,
+    thumbnail: activeDoc?.thumbnail,
+    voice: settings.voice,
+    playing: isPlaying,
+  });
+  mediaMetaRef.current = {
+    name: activeDoc?.name,
+    thumbnail: activeDoc?.thumbnail,
+    voice: settings.voice,
+    playing: isPlaying,
+  };
+
+  const applyMediaSessionMetadata = useCallback(() => {
     if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) return;
     const ms = navigator.mediaSession;
-    ms.metadata = new MediaMetadata({
-      title: activeDoc?.name?.replace(/\.pdf$/i, '') ?? 'Auditory Architect',
-      artist: VOICES.find((v) => v.id === settings.voice)?.name ?? 'Kokoro',
-      album: 'Auditory Architect',
-      artwork: activeDoc?.thumbnail
-        ? [{ src: activeDoc.thumbnail, sizes: '256x256', type: 'image/jpeg' }]
-        : undefined,
-    });
-    ms.playbackState = isPlaying ? 'playing' : 'paused';
-  }, [activeDoc?.name, activeDoc?.thumbnail, settings.voice, isPlaying]);
+    const { name, thumbnail, voice, playing } = mediaMetaRef.current;
+    if (typeof MediaMetadata !== 'undefined') {
+      ms.metadata = new MediaMetadata({
+        title: name?.replace(/\.(pdf|epub)$/i, '') ?? 'Auditory Architect',
+        artist: VOICES.find((v) => v.id === voice)?.name ?? 'Kokoro',
+        album: 'Auditory Architect',
+        artwork: thumbnail
+          ? [{ src: thumbnail, sizes: '256x256', type: 'image/jpeg' }]
+          : undefined,
+      });
+    }
+    ms.playbackState = playing ? 'playing' : 'paused';
+  }, []);
 
-  const cacheKey = (docId: string, idx: number) => `${voiceRef.current}|${docId}:${idx}`;
+  // Keep MediaSession metadata synced for lock-screen & Bluetooth controls.
+  useEffect(() => {
+    applyMediaSessionMetadata();
+  }, [applyMediaSessionMetadata, activeDoc?.name, activeDoc?.thumbnail, settings.voice, isPlaying]);
+
+  const cacheKey = useCallback(
+    (docId: string, idx: number) =>
+      `${voiceRef.current}|${speedRef.current.toFixed(2)}|${docId}:${idx}`,
+    [],
+  );
 
   const fetchAudioBlob = useCallback(async (text: string): Promise<Blob | null> => {
     try {
-      return await TTSEngine.getInstance().generate(text);
+      return await TTSEngine.getInstance().generate(text, undefined, speedRef.current);
     } catch (err) {
       console.warn('[TTS] generate error:', err);
       return null;
@@ -205,7 +233,7 @@ export function useAudioPlayback({
         }
       }
     },
-    [fetchAudioBlob, cacheAudioBlob],
+    [cacheKey, fetchAudioBlob, cacheAudioBlob],
   );
 
   const playSentence = useCallback(
@@ -250,7 +278,7 @@ export function useAudioPlayback({
       preloadSentences(docId, index + 1, chunks);
       onProgressRef.current(docId, index);
     },
-    [haltPlayback, fetchAudioBlob, cacheAudioBlob, getDecodedBuffer, getPlayer, preloadSentences],
+    [cacheKey, haltPlayback, fetchAudioBlob, cacheAudioBlob, getDecodedBuffer, getPlayer, preloadSentences],
   );
 
   const playDocumentFromIndex = useCallback(
@@ -275,6 +303,30 @@ export function useAudioPlayback({
     },
     [activeDoc, playDocumentFromIndex],
   );
+  const playFromIndexRef = useRef(playFromIndex);
+  playFromIndexRef.current = playFromIndex;
+
+  // Debounce speed changes (150ms) so dragging a slider re-synthesizes cleanly
+  // without flooding Kokoro; guard against non-speed re-renders/advances.
+  useEffect(() => {
+    if (prevSpeedRef.current === settings.speed) return;
+    prevSpeedRef.current = settings.speed;
+    speedRef.current = settings.speed;
+    if (speedDebounceRef.current) clearTimeout(speedDebounceRef.current);
+    speedDebounceRef.current = setTimeout(() => {
+      speedDebounceRef.current = null;
+      clearCaches();
+      if (isPlayingRef.current) {
+        playFromIndexRef.current(currentIndexRef.current);
+      }
+    }, 150);
+  }, [settings.speed, clearCaches]);
+
+  useEffect(() => {
+    return () => {
+      if (speedDebounceRef.current) clearTimeout(speedDebounceRef.current);
+    };
+  }, []);
 
   const togglePlayPause = useCallback(() => {
     if (!activeDoc) return;
@@ -312,8 +364,12 @@ export function useAudioPlayback({
     playFromIndex(currentIndex);
   }, [settings.voice, playFromIndex, currentIndex]);
 
-  // Wire MediaSession lock-screen / hardware transport handlers.
-  useEffect(() => {
+  const togglePlayPauseRef = useRef(togglePlayPause);
+  togglePlayPauseRef.current = togglePlayPause;
+  const stepByRef = useRef(stepBy);
+  stepByRef.current = stepBy;
+
+  const registerMediaSessionHandlers = useCallback(() => {
     if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) return;
     const ms = navigator.mediaSession;
     const safeSet = (action: MediaSessionAction, handler: MediaSessionActionHandler | null) => {
@@ -321,21 +377,39 @@ export function useAudioPlayback({
         ms.setActionHandler(action, handler);
       } catch { /* unsupported action */ }
     };
-    safeSet('play', () => togglePlayPause());
-    safeSet('pause', () => togglePlayPause());
-    safeSet('previoustrack', () => stepBy(-1));
-    safeSet('nexttrack', () => stepBy(1));
-    safeSet('seekbackward', () => stepBy(-1));
-    safeSet('seekforward', () => stepBy(1));
+    safeSet('play', () => togglePlayPauseRef.current());
+    safeSet('pause', () => togglePlayPauseRef.current());
+    safeSet('previoustrack', () => stepByRef.current(-1));
+    safeSet('nexttrack', () => stepByRef.current(1));
+    safeSet('seekbackward', () => stepByRef.current(-1));
+    safeSet('seekforward', () => stepByRef.current(1));
+    safeSet('seekto', null);
+  }, []);
+
+  const restoreMediaSession = useCallback(() => {
+    applyMediaSessionMetadata();
+    registerMediaSessionHandlers();
+  }, [applyMediaSessionMetadata, registerMediaSessionHandlers]);
+
+  // Wire MediaSession lock-screen / hardware transport handlers.
+  useEffect(() => {
+    registerMediaSessionHandlers();
     return () => {
-      safeSet('play', null);
-      safeSet('pause', null);
-      safeSet('previoustrack', null);
-      safeSet('nexttrack', null);
-      safeSet('seekbackward', null);
-      safeSet('seekforward', null);
+      if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) return;
+      const ms = navigator.mediaSession;
+      const safeClear = (action: MediaSessionAction) => {
+        try {
+          ms.setActionHandler(action, null);
+        } catch { /* unsupported action */ }
+      };
+      safeClear('play');
+      safeClear('pause');
+      safeClear('previoustrack');
+      safeClear('nexttrack');
+      safeClear('seekbackward');
+      safeClear('seekforward');
     };
-  }, [togglePlayPause, stepBy]);
+  }, [registerMediaSessionHandlers]);
 
   return {
     modelStatus,
@@ -358,5 +432,6 @@ export function useAudioPlayback({
     stepBy,
     seekTo,
     armResumeAfterVoiceChange,
+    restoreMediaSession,
   };
 }

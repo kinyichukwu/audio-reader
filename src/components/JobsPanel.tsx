@@ -1,7 +1,9 @@
 import React, { useEffect, useState } from 'react';
 import {
+  computeJobEtaSeconds,
   deleteJob as deleteTtsJob,
   downloadJob as downloadTtsJob,
+  formatEta,
   listJobs,
   pauseJob as pauseTtsJob,
   resumeJob as resumeTtsJob,
@@ -29,37 +31,93 @@ const STATUS_LABEL: Record<JobRecord['status'], string> = {
   interrupted: 'Server stopped',
 };
 
-export const JobsPanel: React.FC<{ compact?: boolean }> = ({ compact = false }) => {
+export const JobsPanel: React.FC<{
+  compact?: boolean;
+  onPlayJob?: (job: JobRecord) => void;
+  lanUrl?: string | null;
+}> = ({ compact = false, onPlayJob, lanUrl }) => {
   const [, force] = useState(0);
+  const [rssCopied, setRssCopied] = useState(false);
+
   useEffect(() => subscribeJobs(() => force((t) => t + 1)), []);
+
+  useEffect(() => {
+    if (!rssCopied) return;
+    const t = window.setTimeout(() => setRssCopied(false), 2000);
+    return () => window.clearTimeout(t);
+  }, [rssCopied]);
+
   const jobs = listJobs();
   if (jobs.length === 0) return null;
 
+  const baseUrl =
+    lanUrl?.replace(/\/$/, '') ||
+    (typeof window !== 'undefined' ? window.location.origin : '');
+  const rssUrl = baseUrl ? `${baseUrl}/api/podcast.xml` : '/api/podcast.xml';
+
+  const handleCopyRss = async () => {
+    try {
+      if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(rssUrl);
+        setRssCopied(true);
+      }
+    } catch {
+      // Clipboard unavailable
+    }
+  };
+
   return (
     <div>
-      <div className="flex items-center justify-between mb-3">
+      <div className="flex items-center justify-between mb-3 gap-2">
         <h3 className="font-headline font-semibold text-lg">
           Audio Jobs
           <span className="ml-2 text-xs font-label text-on-surface-variant">
             {jobs.filter((j) => j.status === 'running').length} running
           </span>
         </h3>
-        <span className="text-[11px] font-label text-on-surface-variant">
-          Persisted — survives refresh &amp; syncs across devices
-        </span>
+        {!compact && (
+          <span className="text-[11px] font-label text-on-surface-variant">
+            Persisted — survives refresh &amp; syncs across devices
+          </span>
+        )}
       </div>
+
       <div className="space-y-2">
         {jobs.map((j) => (
-          <JobRow key={j.id} job={j} compact={compact} />
+          <JobRow key={j.id} job={j} compact={compact} onPlayJob={onPlayJob} />
         ))}
+      </div>
+
+      <div className="mt-2.5 rounded-xl bg-surface-container-low px-3 py-2 flex items-center gap-2 text-[11px] font-label">
+        <Icon name="rss_feed" className="text-[15px] text-secondary shrink-0" />
+        <span className="font-semibold text-on-surface shrink-0">Podcast RSS</span>
+        <code className="flex-1 min-w-0 truncate font-mono text-[10px] text-on-surface-variant">
+          {rssUrl}
+        </code>
+        <button
+          type="button"
+          onClick={() => void handleCopyRss()}
+          title="Copy Private Podcast RSS URL"
+          aria-label="Copy Podcast RSS URL"
+          className="px-2.5 py-1 rounded-full bg-surface-container-lowest hover:bg-surface-container text-on-surface font-semibold flex items-center gap-1 shrink-0 transition-colors"
+        >
+          <Icon name={rssCopied ? 'check' : 'content_copy'} className="text-[13px]" />
+          <span>{rssCopied ? 'Copied' : 'Copy'}</span>
+        </button>
       </div>
     </div>
   );
 };
 
-const JobRow: React.FC<{ job: JobRecord; compact?: boolean }> = ({ job }) => {
+const JobRow: React.FC<{
+  job: JobRecord;
+  compact?: boolean;
+  onPlayJob?: (job: JobRecord) => void;
+}> = ({ job, onPlayJob }) => {
   const [mp3Progress, setMp3Progress] = useState<number | null>(null);
   const pct = Math.round((job.completedCount / Math.max(1, job.totalSentences)) * 100);
+  const etaSeconds = job.status === 'running' ? (job.etaSeconds ?? computeJobEtaSeconds(job)) : undefined;
+  const etaLabel = etaSeconds != null && etaSeconds > 0 ? formatEta(etaSeconds) : '';
 
   return (
     <div className="rounded-2xl bg-surface-container-lowest p-4 shadow-ambient">
@@ -71,6 +129,7 @@ const JobRow: React.FC<{ job: JobRecord; compact?: boolean }> = ({ job }) => {
             <span>
               {job.completedCount} / {job.totalSentences} chunks
             </span>
+            {etaLabel && <span className="text-secondary font-medium">{etaLabel}</span>}
             <span>
               {job.engine === 'fast' ? 'Fast' : job.engine === 'kokoro' ? 'Kokoro' : job.voice}
             </span>
@@ -103,7 +162,7 @@ const JobRow: React.FC<{ job: JobRecord; compact?: boolean }> = ({ job }) => {
           )}
           {(job.status === 'paused' || job.status === 'interrupted') && (
             <button
-              title={job.status === 'interrupted' ? 'Restart from the beginning' : 'Resume'}
+              title={job.status === 'interrupted' ? 'Resume synthesis' : 'Resume'}
               onClick={() =>
                 resumeTtsJob(job.id).catch((err: Error) => alert(`Couldn't resume: ${err.message}`))
               }
@@ -117,6 +176,15 @@ const JobRow: React.FC<{ job: JobRecord; compact?: boolean }> = ({ job }) => {
           )}
           {job.status === 'done' && (
             <>
+              <button
+                type="button"
+                title="Play audiobook"
+                aria-label={`Play ${job.title}`}
+                onClick={() => onPlayJob?.(job)}
+                className="w-8 h-8 rounded-full bg-secondary-container text-on-secondary-container flex items-center justify-center hover:scale-[.96] transition-transform"
+              >
+                <Icon name="play_arrow" className="text-[18px]" />
+              </button>
               <button
                 title={mp3Progress !== null ? `Encoding… ${mp3Progress}%` : 'Download MP3 (10x smaller)'}
                 disabled={mp3Progress !== null}

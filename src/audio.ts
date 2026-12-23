@@ -506,10 +506,10 @@ export function downloadBlob(blob: Blob, filename: string): void {
   }, 1500);
 }
 
-/** Sanitize a PDF name into a safe filesystem stem. */
+/** Sanitize a PDF or EPUB filename into a safe filesystem stem. */
 export function filenameFromPdfName(pdfName: string, suffix = '.wav'): string {
   const stem = pdfName
-    .replace(/\.pdf$/i, '')
+    .replace(/\.(pdf|epub)$/i, '')
     .replace(/[\\/:*?"<>|]+/g, '_')
     .replace(/\s+/g, ' ')
     .trim()

@@ -5,7 +5,7 @@
 
 import express from 'express';
 import { createReadStream } from 'node:fs';
-import { open, writeFile } from 'node:fs/promises';
+import { open, rename, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import {
   FAST_SAMPLE_RATE,
@@ -17,7 +17,7 @@ import {
   resolveMacVoice,
   synthesizeMacChunk,
 } from './fast-tts.js';
-import { packJobChunks, sanitizeDownloadStem, splitSentences } from './text.js';
+import { clampSpeed, packJobChunks, sanitizeDownloadStem, splitSentences } from './text.js';
 
 function makeJobId() {
   const a = Math.floor(Math.random() * 0xffffffff).toString(36);
@@ -33,6 +33,83 @@ function broadcast(job, event, data) {
       res.write(payload);
     } catch { /* dead listener cleaned up on 'close' */ }
   }
+}
+
+function parseByteRange(rangeHeader, totalBytes) {
+  if (!rangeHeader || typeof rangeHeader !== 'string') return null;
+  const match = rangeHeader.trim().match(/^bytes=(\d*)-(\d*)$/i);
+  if (!match) return { invalid: true };
+  const [, startStr, endStr] = match;
+  if (!startStr && !endStr) return { invalid: true };
+
+  let start;
+  let end;
+  if (!startStr) {
+    const suffixLen = Number(endStr);
+    if (!Number.isFinite(suffixLen) || suffixLen <= 0) return { invalid: true };
+    start = Math.max(0, totalBytes - suffixLen);
+    end = totalBytes - 1;
+  } else {
+    start = Number(startStr);
+    end = endStr ? Math.min(Number(endStr), totalBytes - 1) : totalBytes - 1;
+  }
+
+  if (
+    !Number.isInteger(start) ||
+    !Number.isInteger(end) ||
+    start < 0 ||
+    start >= totalBytes ||
+    start > end
+  ) {
+    return { invalid: true };
+  }
+  return { start, end };
+}
+
+function waitForDrainOrClose(res) {
+  if (res.writableEnded || res.destroyed) return Promise.resolve(false);
+  return new Promise((resolve) => {
+    const cleanup = () => {
+      res.off('drain', onDrain);
+      res.off('close', onClose);
+      res.off('error', onClose);
+    };
+    const onDrain = () => {
+      cleanup();
+      resolve(!res.writableEnded && !res.destroyed);
+    };
+    const onClose = () => {
+      cleanup();
+      resolve(false);
+    };
+    res.once('drain', onDrain);
+    res.once('close', onClose);
+    res.once('error', onClose);
+  });
+}
+
+function jobSnapshot(job) {
+  return {
+    jobId: job.id,
+    engine: job.engine,
+    serverDownload: true,
+    hasMp3: Boolean(job.mp3Path),
+    voice: job.voice,
+    speed: job.speed ?? 1,
+    title: job.title,
+    pdfName: job.pdfName,
+    totalSentences: job.sentences.length,
+    sentences: job.sentences,
+    completed: job.completed,
+    failed: job.failed,
+    totalAudioSec: job.totalAudioSec,
+    status: job.status,
+    createdAt: job.createdAt,
+    finishedAt: job.finishedAt,
+    ready: job.state.map((s) => s === 'done'),
+    errors: job.errors,
+    sampleRate: job.sampleRate || FAST_SAMPLE_RATE,
+  };
 }
 
 export function createJobsService({
@@ -121,7 +198,7 @@ export function createJobsService({
   }
 
   function recordChunkFailure(job, idx, err) {
-    if (job.cancelled) return;
+    if (job.cancelled || job.status === 'cancelled') return;
     job.state[idx] = 'failed';
     job.errors[idx] = err?.message || String(err);
     job.failed += 1;
@@ -137,11 +214,19 @@ export function createJobsService({
   }
 
   function dispatchKokoroJob(job) {
+    const speed = clampSpeed(job.speed, 1);
     for (let i = 0; i < job.sentences.length; i++) {
+      if (job.state[i] === 'done') continue;
       const idx = i;
       const chunkPath = join(job.dir, `chunk-${String(idx).padStart(5, '0')}.pcm`);
+      const tmpChunkPath = `${chunkPath}.tmp`;
       pool
-        .submit(job.sentences[idx], job.voice, { priority: false, owner: job.id, outPath: chunkPath })
+        .submit(job.sentences[idx], job.voice, {
+          priority: false,
+          owner: job.id,
+          outPath: chunkPath,
+          speed,
+        })
         .then(async (result) => {
           if (job.cancelled || job.status === 'cancelled') return;
 
@@ -153,7 +238,17 @@ export function createJobsService({
             durationSec = result.durationSec;
           } else {
             const int16Buf = float32ToInt16Buffer(result.pcm);
-            await writeFile(chunkPath, int16Buf);
+            let renamed = false;
+            try {
+              await writeFile(tmpChunkPath, int16Buf);
+              if (job.cancelled || job.status === 'cancelled') return;
+              await rename(tmpChunkPath, chunkPath);
+              renamed = true;
+            } finally {
+              if (!renamed) {
+                await unlink(tmpChunkPath).catch(() => {});
+              }
+            }
             if (job.cancelled || job.status === 'cancelled') return;
             dataBytes = int16Buf.byteLength;
             durationSec = result.pcm.length / sampleRate;
@@ -169,6 +264,9 @@ export function createJobsService({
           job.state[idx] = 'done';
           job.completed += 1;
           job.totalAudioSec += durationSec;
+          if (job.completed % 10 === 0 && job.completed + job.failed < job.sentences.length) {
+            store.saveJobMeta(job).catch(() => {});
+          }
           broadcast(job, 'progress', {
             idx,
             completed: job.completed,
@@ -186,17 +284,29 @@ export function createJobsService({
   function dispatchFastJob(job) {
     const capabilities = getCapabilities();
     const macVoice = resolveMacVoice(job.voice, capabilities.macVoices);
-    const concurrency = Math.min(fastWorkers, job.sentences.length);
+    const pendingCount = job.state.filter((s) => s !== 'done').length;
+    if (pendingCount === 0) {
+      maybeFinishJob(job);
+      return;
+    }
+    const concurrency = Math.min(fastWorkers, pendingCount);
     console.log(
-      `[server] job ${job.id} fast-tts voice="${macVoice}" chunks=${job.sentences.length} workers=${concurrency}`,
+      `[server] job ${job.id} fast-tts voice="${macVoice}" pending=${pendingCount}/${job.sentences.length} workers=${concurrency}`,
     );
     let nextIdx = 0;
 
     const runWorker = async () => {
       while (true) {
         if (job.cancelled || job.status === 'cancelled') return;
-        const idx = nextIdx++;
-        if (idx >= job.sentences.length) return;
+        let idx;
+        while (nextIdx < job.sentences.length) {
+          const candidate = nextIdx++;
+          if (job.state[candidate] !== 'done') {
+            idx = candidate;
+            break;
+          }
+        }
+        if (idx === undefined) return;
 
         const outWav = join(job.dir, `chunk-${String(idx).padStart(5, '0')}.wav`);
         try {
@@ -218,6 +328,9 @@ export function createJobsService({
           job.state[idx] = 'done';
           job.completed += 1;
           job.totalAudioSec += res.durationSec;
+          if (job.completed % 10 === 0 && job.completed + job.failed < job.sentences.length) {
+            store.saveJobMeta(job).catch(() => {});
+          }
           broadcast(job, 'progress', {
             idx,
             completed: job.completed,
@@ -244,11 +357,67 @@ export function createJobsService({
     return restored.length;
   }
 
+  async function resumeJob(id) {
+    const job = jobs.get(id);
+    if (!job) {
+      const err = new Error('job not found');
+      err.status = 404;
+      throw err;
+    }
+    if (job.status === 'cancelled' || job.cancelled) {
+      const err = new Error('Job was cancelled.');
+      err.status = 409;
+      throw err;
+    }
+    if (job.status === 'running') {
+      return jobSnapshot(job);
+    }
+
+    const capabilities = getCapabilities();
+    const useFast = job.engine === 'fast' && capabilities.fastTts;
+    if (!useFast && !pool.isKokoroReady()) {
+      const err = new Error('Worker pool is still warming.');
+      err.status = 503;
+      err.retryAfter = '5';
+      throw err;
+    }
+
+    // Reset failed indices back to pending while keeping 'done' chunks intact.
+    for (let i = 0; i < job.sentences.length; i++) {
+      if (job.state[i] !== 'done') {
+        job.state[i] = 'pending';
+        job.errors[i] = null;
+      }
+    }
+    job.failed = 0;
+    job.completed = job.state.filter((s) => s === 'done').length;
+
+    if (job.sentences.length > 0 && job.completed === job.sentences.length) {
+      job.status = 'done';
+      maybeFinishJob(job);
+      return jobSnapshot(job);
+    }
+
+    job.status = 'running';
+    job.cancelled = false;
+    job.finishedAt = null;
+    job.abortController = new AbortController();
+    await store.saveJobMeta(job).catch(() => {});
+
+    console.log(
+      `[server] job ${job.id} resuming (${job.engine}) ${job.completed}/${job.sentences.length} already done`,
+    );
+    if (useFast) dispatchFastJob(job);
+    else dispatchKokoroJob(job);
+
+    return jobSnapshot(job);
+  }
+
   const router = express.Router();
 
   router.post('/', async (req, res) => {
     const capabilities = getCapabilities();
-    const { text, voice = 'af_heart', title = 'Untitled', pdfName, engine = 'auto' } =
+    const { text, voice = 'af_heart', title = 'Untitled', pdfName, engine = 'auto', speed = 1 } =
       req.body || {};
     if (!text || typeof text !== 'string') {
       return res.status(400).json({ error: 'Field "text" (string) is required.' });
@@ -276,12 +445,14 @@ export function createJobsService({
     const safePdfName = String(
       pdfName || (safeTitle.toLowerCase().endsWith('.pdf') ? safeTitle : `${safeTitle}.pdf`),
     ).slice(0, 220);
+    const resolvedSpeed = clampSpeed(speed, 1);
 
     const job = {
       id,
       dir: jobDir,
       engine: resolvedEngine,
       voice,
+      speed: resolvedSpeed,
       title: safeTitle,
       pdfName: safePdfName,
       sentences,
@@ -307,7 +478,7 @@ export function createJobsService({
     });
 
     console.log(
-      `[server] job ${id} created engine=${resolvedEngine} voice=${voice} chunks=${sentences.length} title="${job.title}"`,
+      `[server] job ${id} created engine=${resolvedEngine} voice=${voice} speed=${resolvedSpeed} chunks=${sentences.length} title="${job.title}"`,
     );
     if (useFast) dispatchFastJob(job);
     else dispatchKokoroJob(job);
@@ -318,6 +489,7 @@ export function createJobsService({
       serverDownload: true,
       ffmpeg: capabilities.ffmpeg,
       voice,
+      speed: resolvedSpeed,
       title: job.title,
       pdfName: job.pdfName,
       totalSentences: sentences.length,
@@ -340,6 +512,7 @@ export function createJobsService({
           title: j.title,
           pdfName: j.pdfName,
           voice: j.voice,
+          speed: j.speed ?? 1,
           status: j.status,
           completed: j.completed,
           failed: j.failed,
@@ -355,26 +528,21 @@ export function createJobsService({
   router.get('/:id', (req, res) => {
     const job = jobs.get(req.params.id);
     if (!job) return res.status(404).json({ error: 'job not found' });
-    res.json({
-      jobId: job.id,
-      engine: job.engine,
-      serverDownload: true,
-      hasMp3: Boolean(job.mp3Path),
-      voice: job.voice,
-      title: job.title,
-      pdfName: job.pdfName,
-      totalSentences: job.sentences.length,
-      sentences: job.sentences,
-      completed: job.completed,
-      failed: job.failed,
-      totalAudioSec: job.totalAudioSec,
-      status: job.status,
-      createdAt: job.createdAt,
-      finishedAt: job.finishedAt,
-      ready: job.state.map((s) => s === 'done'),
-      errors: job.errors,
-      sampleRate: job.sampleRate || FAST_SAMPLE_RATE,
-    });
+    res.json(jobSnapshot(job));
+  });
+
+  router.post('/:id/resume', async (req, res) => {
+    try {
+      const snapshot = await resumeJob(req.params.id);
+      res.json(snapshot);
+    } catch (err) {
+      if (err?.retryAfter) res.set('Retry-After', err.retryAfter);
+      if (err && typeof err.status === 'number') {
+        return res.status(err.status).json({ error: err.message });
+      }
+      console.error(`[server] POST /api/jobs/${req.params.id}/resume error:`, err);
+      res.status(500).json({ error: err?.message || 'Failed to resume job' });
+    }
   });
 
   router.get('/:id/events', (req, res) => {
@@ -488,6 +656,7 @@ export function createJobsService({
     try {
       if (format === 'mp3') {
         const mp3Path = await ensureJobMp3(job, silenceMs);
+        res.set('Accept-Ranges', 'bytes');
         res.set('Content-Type', 'audio/mpeg');
         res.set('Content-Disposition', `${disposition}; filename="${stem}.mp3"`);
         res.sendFile(mp3Path);
@@ -507,29 +676,108 @@ export function createJobsService({
         if (silenceBuf && i < readyChunks.length - 1) totalDataBytes += silenceBuf.byteLength;
       }
 
-      res.set('Content-Type', 'audio/wav');
-      res.set('Content-Length', String(44 + totalDataBytes));
-      res.set('Content-Disposition', `${disposition}; filename="${stem}.wav"`);
-      res.write(buildWavHeader(totalDataBytes, sampleRate));
+      const wavHeader = buildWavHeader(totalDataBytes, sampleRate);
+      const totalBytes = wavHeader.byteLength + totalDataBytes;
+      const segments = [];
+      let cursor = 0;
+
+      segments.push({
+        type: 'buf',
+        buf: wavHeader,
+        start: cursor,
+        end: cursor + wavHeader.byteLength - 1,
+      });
+      cursor += wavHeader.byteLength;
 
       for (let i = 0; i < readyChunks.length; i++) {
-        if (res.writableEnded || res.destroyed) break;
         const c = readyChunks[i];
         if (c.dataBytes > 0) {
+          segments.push({
+            type: 'file',
+            path: c.path,
+            fileOffset: c.dataOffset || 0,
+            start: cursor,
+            end: cursor + c.dataBytes - 1,
+          });
+          cursor += c.dataBytes;
+        }
+        if (silenceBuf && i < readyChunks.length - 1) {
+          segments.push({
+            type: 'buf',
+            buf: silenceBuf,
+            start: cursor,
+            end: cursor + silenceBuf.byteLength - 1,
+          });
+          cursor += silenceBuf.byteLength;
+        }
+      }
+
+      res.set('Content-Type', 'audio/wav');
+      res.set('Accept-Ranges', 'bytes');
+      res.set('Content-Disposition', `${disposition}; filename="${stem}.wav"`);
+
+      const rangeHeader = req.headers.range;
+      let start = 0;
+      let end = totalBytes - 1;
+      if (rangeHeader) {
+        const parsed = parseByteRange(rangeHeader, totalBytes);
+        if (parsed?.invalid) {
+          res.set('Content-Range', `bytes */${totalBytes}`);
+          return res.status(416).end();
+        }
+        start = parsed.start;
+        end = parsed.end;
+        res.status(206);
+        res.set('Content-Range', `bytes ${start}-${end}/${totalBytes}`);
+      } else {
+        res.status(200);
+      }
+      res.set('Content-Length', String(end - start + 1));
+
+      if (req.method === 'HEAD') {
+        res.end();
+        return;
+      }
+
+      for (const seg of segments) {
+        if (res.writableEnded || res.destroyed) break;
+        if (seg.end < start) continue;
+        if (seg.start > end) break;
+
+        const ovStart = Math.max(start, seg.start);
+        const ovEnd = Math.min(end, seg.end);
+        const localOffset = ovStart - seg.start;
+        const localEnd = ovEnd - seg.start;
+
+        if (seg.type === 'buf') {
+          const slice = seg.buf.subarray(localOffset, localEnd + 1);
+          if (res.writableEnded || res.destroyed) break;
+          if (!res.write(slice)) {
+            const ok = await waitForDrainOrClose(res);
+            if (!ok) break;
+          }
+        } else {
           await new Promise((resolveStream, rejectStream) => {
-            const rs = createReadStream(c.path, {
-              start: c.dataOffset || 0,
-              end: (c.dataOffset || 0) + c.dataBytes - 1,
+            const rs = createReadStream(seg.path, {
+              start: seg.fileOffset + localOffset,
+              end: seg.fileOffset + localEnd,
             });
-            rs.on('error', rejectStream);
-            rs.on('end', resolveStream);
+            const onClose = () => {
+              rs.destroy();
+              resolveStream();
+            };
+            res.once('close', onClose);
+            rs.on('error', (err) => {
+              res.off('close', onClose);
+              rejectStream(err);
+            });
+            rs.on('end', () => {
+              res.off('close', onClose);
+              resolveStream();
+            });
             rs.pipe(res, { end: false });
           });
-        }
-        if (silenceBuf && i < readyChunks.length - 1 && !res.destroyed) {
-          if (!res.write(silenceBuf)) {
-            await new Promise((r) => res.once('drain', r));
-          }
+          if (res.writableEnded || res.destroyed) break;
         }
       }
       res.end();
@@ -568,5 +816,5 @@ export function createJobsService({
     res.json({ ok: true });
   });
 
-  return { jobs, restoreFromDisk, router };
+  return { jobs, restoreFromDisk, resumeJob, router };
 }

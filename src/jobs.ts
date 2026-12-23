@@ -57,6 +57,11 @@ import {
 import { apiUrl, isJsonResponse } from './api';
 import { createIdbClient, idbDeleteRange, idbReq } from './idb';
 
+function clampJobSpeed(speed?: number): number {
+  if (typeof speed !== 'number' || !Number.isFinite(speed)) return 1;
+  return Math.min(2.5, Math.max(0.5, speed));
+}
+
 /* ------------------------------------------------------------------ */
 /* Types                                                               */
 /* ------------------------------------------------------------------ */
@@ -81,12 +86,16 @@ export interface JobRecord {
   title: string;
   /** Voice id the job was started with. */
   voice: string;
+  /** Native synthesis speed [0.5, 2.5]. */
+  speed?: number;
   /** Synthesis engine used on the server ('fast' macOS native or 'kokoro'). */
   engine?: 'fast' | 'kokoro';
   /** When true, the server assembles & streams the final audio directly from disk. */
   serverDownload?: boolean;
   /** Cumulative audio duration in seconds (reported by server progress events). */
   audioSeconds?: number;
+  /** Rolling estimated seconds remaining while running. */
+  etaSeconds?: number;
   /** Full per-sentence text in document order. */
   sentences: string[];
   /** Full raw text (joined, cleaned). Kept so we can re-start on interrupt. */
@@ -110,6 +119,32 @@ export interface CreateJobOpts {
   title: string;
   pdfName: string;
   engine?: JobEngine;
+  speed?: number;
+}
+
+/** Format remaining seconds into a concise human-readable ETA label. */
+export function formatEta(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds < 0) return '';
+  const s = Math.max(0, Math.round(seconds));
+  if (s < 60) return `~${s}s left`;
+  if (s < 3600) return `~${Math.ceil(s / 60)} min left`;
+  const h = Math.floor(s / 3600);
+  const m = Math.ceil((s % 3600) / 60);
+  if (m >= 60) return `~${h + 1}h 0m left`;
+  return `~${h}h ${m}m left`;
+}
+
+/** Compute rolling ETA (in seconds) for a running job once >= 2 chunks finish. */
+export function computeJobEtaSeconds(job: JobRecord, now = Date.now()): number | undefined {
+  if (job.status !== 'running') return undefined;
+  if (job.completedCount < 2 || job.completedCount >= job.totalSentences) return undefined;
+  if (typeof job.etaSeconds === 'number' && Number.isFinite(job.etaSeconds)) {
+    return job.etaSeconds;
+  }
+  const elapsedSec = (now - job.createdAt) / 1000;
+  if (elapsedSec <= 0) return undefined;
+  const remaining = job.totalSentences - job.completedCount;
+  return Math.max(1, Math.round((elapsedSec / job.completedCount) * remaining));
 }
 
 /* ------------------------------------------------------------------ */
@@ -231,6 +266,10 @@ interface JobRuntime {
   stored: Set<number>;
   /** True if the user paused: suppress dispatch + close SSE. */
   paused: boolean;
+  /** Timestamp when the current active run/resume started (ms epoch). */
+  runStartedAt?: number;
+  /** Completed chunk count at `runStartedAt` for rolling ETA across resumes. */
+  runStartCompleted?: number;
 }
 const runtime = new Map<string, JobRuntime>();
 
@@ -339,6 +378,10 @@ function openEventStream(job: JobRecord): void {
   const rt = ensureRuntime(job.id);
   if (rt.eventSource) return; // already connected
   if (rt.paused) return;
+  if (rt.runStartedAt === undefined) {
+    rt.runStartedAt = Date.now();
+    rt.runStartCompleted = job.completedCount;
+  }
 
   const url = apiUrl(`/api/jobs/${job.serverJobId}/events`);
   const es = new EventSource(url);
@@ -387,11 +430,31 @@ function openEventStream(job: JobRecord): void {
       };
       const current = cache.get(job.id);
       if (!current) return;
+      const updatedTotal = data.total > 0 ? data.total : current.totalSentences;
+      let etaSeconds: number | undefined;
+      if (data.completed >= 2 && data.completed < updatedTotal) {
+        const startTime = rt.runStartedAt ?? current.createdAt;
+        const baseCompleted = rt.runStartCompleted ?? 0;
+        const deltaCompleted = data.completed - baseCompleted;
+        const effectiveCompleted = deltaCompleted >= 2 ? deltaCompleted : data.completed;
+        const effectiveElapsedSec =
+          deltaCompleted >= 2
+            ? (Date.now() - startTime) / 1000
+            : (Date.now() - current.createdAt) / 1000;
+        if (effectiveElapsedSec > 0 && effectiveCompleted > 0) {
+          const remaining = Math.max(0, updatedTotal - data.completed);
+          etaSeconds = Math.max(
+            1,
+            Math.round((effectiveElapsedSec / effectiveCompleted) * remaining),
+          );
+        }
+      }
       const updated: JobRecord = {
         ...current,
         completedCount: data.completed,
         failedCount: data.failed,
         audioSeconds: data.totalAudioSec ?? current.audioSeconds,
+        etaSeconds,
       };
       if (updated.serverDownload) {
         // Fast path: no per-chunk HTTP GET or IDB PCM write; just update UI!
@@ -450,6 +513,7 @@ function openEventStream(job: JobRecord): void {
         completedCount: data.completed,
         failedCount: data.failed,
         audioSeconds: data.totalAudioSec ?? after.audioSeconds,
+        etaSeconds: undefined,
         finishedAt: Date.now(),
       });
     } finally {
@@ -555,6 +619,7 @@ function onPcmArrived(_id: string): void {
  * (not when synthesis finishes — the caller drives that via subscribe).
  */
 export async function createJob(opts: CreateJobOpts): Promise<JobRecord> {
+  const resolvedSpeed = opts.speed !== undefined ? clampJobSpeed(opts.speed) : undefined;
   const res = await fetch(apiUrl('/api/jobs'), {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -564,6 +629,7 @@ export async function createJob(opts: CreateJobOpts): Promise<JobRecord> {
       title: opts.title,
       pdfName: opts.pdfName,
       engine: opts.engine ?? 'auto',
+      ...(resolvedSpeed !== undefined ? { speed: resolvedSpeed } : {}),
     }),
   });
   if (!res.ok) {
@@ -588,6 +654,7 @@ export async function createJob(opts: CreateJobOpts): Promise<JobRecord> {
     serverJobId: data.jobId,
     title: data.title,
     voice: data.voice,
+    speed: resolvedSpeed,
     engine: data.engine,
     serverDownload: data.serverDownload,
     audioSeconds: 0,
@@ -602,6 +669,9 @@ export async function createJob(opts: CreateJobOpts): Promise<JobRecord> {
     finishedAt: null,
     pdfName: opts.pdfName,
   };
+  const rt = ensureRuntime(id);
+  rt.runStartedAt = now;
+  rt.runStartCompleted = 0;
   await saveAndNotify(job);
   openEventStream(job);
   return job;
@@ -734,9 +804,66 @@ export async function resumeJob(id: string): Promise<void> {
   if (job.status !== 'paused' && job.status !== 'interrupted') return;
 
   if (job.status === 'interrupted') {
-    // Re-create server-side from stored text. Server issues a new jobId.
-    // Existing PCM in IDB is discarded because we don't trust cross-run
-    // style-embedding continuity.
+    // First attempt true mid-book resume on the server (preserves existing
+    // chunk-*.pcm / chunk-*.wav files and client IDB PCM).
+    const resumeRes = await fetch(apiUrl(`/api/jobs/${job.serverJobId}/resume`), {
+      method: 'POST',
+    });
+
+    if (resumeRes.ok) {
+      const ct = (resumeRes.headers.get('content-type') || '').toLowerCase();
+      if (ct.includes('text/html')) {
+        throw new Error('Server is unavailable for job resume.');
+      }
+      const data = (await resumeRes.json()) as {
+        status?: JobStatus;
+        completed?: number;
+        failed?: number;
+        total?: number;
+        totalAudioSec?: number;
+        engine?: 'fast' | 'kokoro';
+        serverDownload?: boolean;
+        sampleRate?: number;
+        finishedAt?: number | null;
+      };
+      const nextStatus: JobStatus = data.status === 'done' ? 'done' : 'running';
+      const rt = ensureRuntime(id);
+      rt.paused = false;
+      rt.inflight.clear();
+      rt.runStartedAt = Date.now();
+      rt.runStartCompleted =
+        typeof data.completed === 'number' ? data.completed : job.completedCount;
+      await saveAndNotify({
+        ...job,
+        engine: data.engine ?? job.engine,
+        serverDownload: data.serverDownload ?? job.serverDownload,
+        status: nextStatus,
+        completedCount:
+          typeof data.completed === 'number' ? data.completed : job.completedCount,
+        failedCount: 0,
+        totalSentences:
+          typeof data.total === 'number' && data.total > 0 ? data.total : job.totalSentences,
+        audioSeconds:
+          typeof data.totalAudioSec === 'number' ? data.totalAudioSec : job.audioSeconds,
+        sampleRate: data.sampleRate ?? job.sampleRate,
+        finishedAt: nextStatus === 'done' ? (data.finishedAt ?? Date.now()) : null,
+        etaSeconds: undefined,
+      });
+      if (nextStatus === 'running') {
+        openEventStream(cache.get(id)!);
+      }
+      return;
+    }
+
+    if (resumeRes.status !== 404) {
+      const err = await resumeRes.json().catch(() => ({}));
+      throw new Error(
+        (err as { error?: string }).error || `Failed to resume job: ${resumeRes.status}`,
+      );
+    }
+
+    // Server returned 404 (job directory gone). Fall back to re-creating from
+    // stored text and clearing stale IDB PCM.
     await db.tx(STORE_PCM, 'readwrite', async (tx) => {
       const range = IDBKeyRange.bound([id, -Infinity], [id, Infinity]);
       await idbDeleteRange(tx.objectStore(STORE_PCM), range);
@@ -765,6 +892,7 @@ export async function resumeJob(id: string): Promise<void> {
         title: job.title,
         pdfName: job.pdfName,
         engine: job.engine ?? 'auto',
+        ...(job.speed !== undefined ? { speed: job.speed } : {}),
       }),
     });
     if (!res.ok) throw new Error('Failed to restart job on server.');
@@ -776,6 +904,12 @@ export async function resumeJob(id: string): Promise<void> {
       sentences?: string[];
       sampleRate: number;
     };
+    const now = Date.now();
+    const rt = ensureRuntime(id);
+    rt.paused = false;
+    rt.inflight.clear();
+    rt.runStartedAt = now;
+    rt.runStartCompleted = 0;
     await saveAndNotify({
       ...job,
       serverJobId: data.jobId,
@@ -786,14 +920,12 @@ export async function resumeJob(id: string): Promise<void> {
       completedCount: 0,
       failedCount: 0,
       audioSeconds: 0,
+      etaSeconds: undefined,
       totalSentences: data.totalSentences,
       sampleRate: data.sampleRate,
-      createdAt: Date.now(),
+      createdAt: now,
       finishedAt: null,
     });
-    const rt = ensureRuntime(id);
-    rt.paused = false;
-    rt.inflight.clear();
     openEventStream(cache.get(id)!);
     return;
   }
@@ -801,6 +933,8 @@ export async function resumeJob(id: string): Promise<void> {
   // Plain paused → resume.
   const rt = ensureRuntime(id);
   rt.paused = false;
+  rt.runStartedAt = Date.now();
+  rt.runStartCompleted = job.completedCount;
   await saveAndNotify({ ...job, status: 'running' });
   openEventStream(cache.get(id)!);
 }

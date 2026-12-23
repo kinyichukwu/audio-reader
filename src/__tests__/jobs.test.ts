@@ -491,4 +491,127 @@ describe('jobs state machine', () => {
     expect(jobs.listJobs()).toHaveLength(0);
     expect(fetchMock).toHaveBeenLastCalledWith('/api/jobs/srv-done-del', { method: 'DELETE' });
   });
+
+  /* 16. interrupted resume calls POST /api/jobs/:id/resume without discarding completedCount or IDB PCM */
+  it('resumeJob on interrupted job calls POST /api/jobs/:id/resume and preserves completedCount & stored PCM', async () => {
+    const fetchMock = fetch as ReturnType<typeof vi.fn>;
+    fetchMock.mockResolvedValueOnce(ok({ jobId: 'srv-int-1', ...defaults }));
+
+    const job = await jobs.createJob({
+      text: 'a b c',
+      voice: 'af_heart',
+      title: 'Interrupted',
+      pdfName: 'interrupted.pdf',
+    });
+
+    const es = MockEventSource.instances[MockEventSource.instances.length - 1];
+    fetchMock.mockResolvedValueOnce(pcmResponse());
+    es.emit('progress', { idx: 0, completed: 1, failed: 0, total: 3 });
+    await new Promise((r) => setTimeout(r, 25));
+    expect(await jobs.storedPcmCount(job.id)).toBe(1);
+
+    // Simulate server losing active connection → probe returns 404 → marked interrupted
+    fetchMock.mockResolvedValueOnce(new Response(null, { status: 404 }));
+    es.onerror?.();
+    await new Promise((r) => setTimeout(r, 25));
+    expect(jobs.listJobs()[0].status).toBe('interrupted');
+
+    // Now server comes back with POST /api/jobs/:id/resume returning 200
+    fetchMock.mockResolvedValueOnce(
+      ok({
+        jobId: 'srv-int-1',
+        status: 'running',
+        completed: 1,
+        failed: 0,
+        total: 3,
+        totalAudioSec: 2.5,
+      }),
+    );
+
+    await jobs.resumeJob(job.id);
+
+    expect(fetchMock).toHaveBeenLastCalledWith('/api/jobs/srv-int-1/resume', { method: 'POST' });
+    const resumed = jobs.listJobs()[0];
+    expect(resumed.status).toBe('running');
+    expect(resumed.serverJobId).toBe('srv-int-1');
+    expect(resumed.completedCount).toBe(1);
+    expect(await jobs.storedPcmCount(job.id)).toBe(1);
+  });
+
+  /* 17. interrupted resume falls back to POST /api/jobs when /resume returns 404 */
+  it('resumeJob on interrupted job falls back to POST /api/jobs restart when /resume returns 404', async () => {
+    const fetchMock = fetch as ReturnType<typeof vi.fn>;
+    fetchMock.mockResolvedValueOnce(ok({ jobId: 'srv-gone-1', ...defaults }));
+
+    const job = await jobs.createJob({
+      text: 'a b c',
+      voice: 'af_heart',
+      title: 'Gone Book',
+      pdfName: 'gone.pdf',
+      speed: 1.5,
+    });
+
+    const es = MockEventSource.instances[MockEventSource.instances.length - 1];
+    fetchMock.mockResolvedValueOnce(pcmResponse());
+    es.emit('progress', { idx: 0, completed: 1, failed: 0, total: 3 });
+    await new Promise((r) => setTimeout(r, 25));
+    expect(await jobs.storedPcmCount(job.id)).toBe(1);
+
+    // Mark interrupted via onerror 404 probe
+    fetchMock.mockResolvedValueOnce(new Response(null, { status: 404 }));
+    es.onerror?.();
+    await new Promise((r) => setTimeout(r, 25));
+    expect(jobs.listJobs()[0].status).toBe('interrupted');
+
+    // /resume returns 404 → falls back to POST /api/jobs
+    fetchMock
+      .mockResolvedValueOnce(new Response(JSON.stringify({ error: 'job not found' }), { status: 404 }))
+      .mockResolvedValueOnce(ok({ jobId: 'srv-restarted-2', ...defaults }));
+
+    await jobs.resumeJob(job.id);
+
+    const updated = jobs.listJobs()[0];
+    expect(updated.status).toBe('running');
+    expect(updated.serverJobId).toBe('srv-restarted-2');
+    expect(updated.completedCount).toBe(0);
+    // Stale PCM from the lost server run should have been cleared on full restart
+    expect(await jobs.storedPcmCount(job.id)).toBe(0);
+    expect(fetchMock).toHaveBeenLastCalledWith(
+      '/api/jobs',
+      expect.objectContaining({
+        method: 'POST',
+        body: expect.stringContaining('"speed":1.5'),
+      }),
+    );
+  });
+
+  /* 18. formatEta & computeJobEtaSeconds */
+  it('formatEta formats seconds, minutes, and hours cleanly', () => {
+    expect(jobs.formatEta(-1)).toBe('');
+    expect(jobs.formatEta(42)).toBe('~42s left');
+    expect(jobs.formatEta(125)).toBe('~3 min left');
+    expect(jobs.formatEta(3665)).toBe('~1h 2m left');
+    expect(jobs.formatEta(7199)).toBe('~2h 0m left');
+
+    const eta = jobs.computeJobEtaSeconds(
+      {
+        id: 'j1',
+        serverJobId: 's1',
+        title: 'Test',
+        voice: 'af_heart',
+        sentences: ['a', 'b', 'c', 'd'],
+        text: 'a b c d',
+        sampleRate: 24000,
+        totalSentences: 4,
+        completedCount: 2,
+        failedCount: 0,
+        status: 'running',
+        createdAt: 1000,
+        finishedAt: null,
+        pdfName: 'test.pdf',
+      },
+      11000,
+    );
+    expect(eta).toBe(10);
+  });
 });

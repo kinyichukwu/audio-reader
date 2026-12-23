@@ -8,6 +8,7 @@
 
 import { apiUrl, isJsonResponse } from './api';
 import { createIdbClient, idbReq } from './idb';
+import type { ChapterInfo, DocumentSourceType } from './types';
 
 export interface DocumentRecord {
   id: string;
@@ -18,6 +19,11 @@ export interface DocumentRecord {
   totalSentences: number;
   addedAt: number;
   updatedAt?: number;
+  chapters?: ChapterInfo[];
+  /** Sorted sentence indices (0-based) that begin a new paragraph (typically includes 0). */
+  paragraphBreaks?: number[];
+  sourceType?: DocumentSourceType;
+  sourceUrl?: string;
 }
 
 const DB_NAME = 'aa-library';
@@ -115,13 +121,37 @@ export async function deleteDocumentFromServer(id: string): Promise<void> {
   } catch { /* offline / static deploy — ignore */ }
 }
 
+function mergeDocMetadata(primary: DocumentRecord, fallback: DocumentRecord): DocumentRecord {
+  const chapters = primary.chapters ?? fallback.chapters;
+  const paragraphBreaks = primary.paragraphBreaks ?? fallback.paragraphBreaks;
+  const sourceType = primary.sourceType ?? fallback.sourceType;
+  const sourceUrl = primary.sourceUrl ?? fallback.sourceUrl;
+
+  return {
+    ...primary,
+    ...(chapters !== undefined ? { chapters } : {}),
+    ...(paragraphBreaks !== undefined ? { paragraphBreaks } : {}),
+    ...(sourceType !== undefined ? { sourceType } : {}),
+    ...(sourceUrl !== undefined ? { sourceUrl } : {}),
+  };
+}
+
+function hasExtraMetadata(source: DocumentRecord, target: DocumentRecord): boolean {
+  return (
+    (source.chapters !== undefined && target.chapters === undefined) ||
+    (source.paragraphBreaks !== undefined && target.paragraphBreaks === undefined) ||
+    (source.sourceType !== undefined && target.sourceType === undefined) ||
+    (source.sourceUrl !== undefined && target.sourceUrl === undefined)
+  );
+}
+
 /**
  * Bi-directionally merge the device's IndexedDB library with the local
  * server's persisted library.
  *
  *   1. Apply server tombstones (remove docs deleted on another device).
  *   2. Pull docs from the server (taking the newer reading position if a
- *      doc exists on both devices).
+ *      doc exists on both devices, while preserving structural metadata).
  *   3. Push local-only docs up to the server so books added on one device
  *      immediately appear on others.
  *
@@ -168,12 +198,35 @@ export async function syncLibraryFromServer(): Promise<DocumentRecord[]> {
     } else {
       const sTs = sDoc.updatedAt ?? sDoc.addedAt ?? 0;
       const lTs = lDoc.updatedAt ?? lDoc.addedAt ?? 0;
-      if (sTs > lTs && sDoc.lastReadIndex !== lDoc.lastReadIndex) {
-        await putDocument({ ...lDoc, lastReadIndex: sDoc.lastReadIndex, updatedAt: sDoc.updatedAt });
-      } else if (lTs > sTs && lDoc.lastReadIndex !== sDoc.lastReadIndex) {
-        void pushProgressToServer(lDoc.id, lDoc.lastReadIndex);
-      } else if (sDoc.lastReadIndex > lDoc.lastReadIndex) {
-        await putDocument({ ...lDoc, lastReadIndex: sDoc.lastReadIndex, updatedAt: sDoc.updatedAt });
+      if (sTs > lTs) {
+        if (sDoc.lastReadIndex !== lDoc.lastReadIndex || hasExtraMetadata(sDoc, lDoc)) {
+          const merged = mergeDocMetadata(
+            { ...lDoc, lastReadIndex: sDoc.lastReadIndex, updatedAt: sDoc.updatedAt },
+            sDoc,
+          );
+          // Prefer server's newer metadata when available
+          if (sDoc.chapters !== undefined) merged.chapters = sDoc.chapters;
+          if (sDoc.paragraphBreaks !== undefined) merged.paragraphBreaks = sDoc.paragraphBreaks;
+          if (sDoc.sourceType !== undefined) merged.sourceType = sDoc.sourceType;
+          if (sDoc.sourceUrl !== undefined) merged.sourceUrl = sDoc.sourceUrl;
+          await putDocument(merged);
+        }
+      } else if (lTs > sTs) {
+        if (hasExtraMetadata(sDoc, lDoc)) {
+          await putDocument(mergeDocMetadata(lDoc, sDoc));
+        }
+        if (lDoc.lastReadIndex !== sDoc.lastReadIndex) {
+          void pushProgressToServer(lDoc.id, lDoc.lastReadIndex);
+        }
+      } else {
+        const nextIndex = Math.max(sDoc.lastReadIndex, lDoc.lastReadIndex);
+        if (nextIndex !== lDoc.lastReadIndex || hasExtraMetadata(sDoc, lDoc)) {
+          const merged = mergeDocMetadata(
+            { ...lDoc, lastReadIndex: nextIndex, updatedAt: sDoc.updatedAt ?? lDoc.updatedAt },
+            sDoc,
+          );
+          await putDocument(merged);
+        }
       }
     }
   }

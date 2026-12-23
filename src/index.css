@@ -2,8 +2,120 @@
 @tailwind components;
 @tailwind utilities;
 
-:root {
+:root,
+[data-theme="light"] {
   color-scheme: light;
+
+  /* Auditory Architect light palette (RGB triplets) */
+  --aa-primary: 87 95 117;
+  --aa-primary-container: 218 226 253;
+  --aa-primary-gradient-end: 79 91 122;
+  --aa-primary-dim: 75 83 105;
+  --aa-on-primary: 249 248 255;
+  --aa-on-primary-container: 74 81 103;
+  --aa-secondary: 0 91 196;
+  --aa-secondary-dim: 0 79 173;
+  --aa-secondary-container: 216 226 255;
+  --aa-on-secondary: 249 248 255;
+  --aa-on-secondary-container: 0 78 170;
+  --aa-tertiary: 134 84 0;
+  --aa-tertiary-container: 248 160 16;
+  --aa-on-tertiary-container: 74 44 0;
+  --aa-error: 168 56 54;
+  --aa-error-container: 250 116 111;
+  --aa-on-error-container: 110 10 18;
+  --aa-background: 250 248 254;
+  --aa-on-background: 48 50 59;
+  --aa-surface: 250 248 254;
+  --aa-surface-bright: 250 248 254;
+  --aa-surface-dim: 217 217 228;
+  --aa-surface-lowest: 255 255 255;
+  --aa-surface-low: 244 243 250;
+  --aa-surface-container: 238 237 246;
+  --aa-surface-high: 232 231 241;
+  --aa-surface-highest: 225 226 237;
+  --aa-on-surface: 48 50 59;
+  --aa-on-surface-variant: 93 95 104;
+  --aa-outline: 121 122 132;
+  --aa-outline-variant: 176 177 188;
+  --aa-inverse-surface: 13 14 18;
+}
+
+[data-theme="dark"] {
+  color-scheme: dark;
+
+  --aa-primary: 184 196 224;
+  --aa-primary-container: 50 58 79;
+  --aa-primary-gradient-end: 148 164 202;
+  --aa-primary-dim: 154 169 204;
+  --aa-on-primary: 24 29 43;
+  --aa-on-primary-container: 220 228 252;
+  --aa-secondary: 109 168 255;
+  --aa-secondary-dim: 84 150 250;
+  --aa-secondary-container: 30 54 92;
+  --aa-on-secondary: 10 25 48;
+  --aa-on-secondary-container: 207 226 255;
+  --aa-tertiary: 247 183 77;
+  --aa-tertiary-container: 92 59 4;
+  --aa-on-tertiary-container: 255 224 168;
+  --aa-error: 255 138 132;
+  --aa-error-container: 105 34 34;
+  --aa-on-error-container: 255 215 212;
+  --aa-background: 18 20 26;
+  --aa-on-background: 234 236 244;
+  --aa-surface: 18 20 26;
+  --aa-surface-bright: 31 34 45;
+  --aa-surface-dim: 13 14 19;
+  --aa-surface-lowest: 24 27 35;
+  --aa-surface-low: 29 32 41;
+  --aa-surface-container: 35 39 51;
+  --aa-surface-high: 42 47 61;
+  --aa-surface-highest: 51 57 73;
+  --aa-on-surface: 234 236 244;
+  --aa-on-surface-variant: 165 170 184;
+  --aa-outline: 132 137 153;
+  --aa-outline-variant: 70 76 93;
+  --aa-inverse-surface: 234 236 244;
+}
+
+[data-theme="sepia"] {
+  color-scheme: light;
+
+  --aa-primary: 111 83 59;
+  --aa-primary-container: 231 214 193;
+  --aa-primary-gradient-end: 140 98 63;
+  --aa-primary-dim: 94 68 47;
+  --aa-on-primary: 252 248 240;
+  --aa-on-primary-container: 76 53 35;
+  --aa-secondary: 139 79 31;
+  --aa-secondary-dim: 117 64 21;
+  --aa-secondary-container: 242 222 199;
+  --aa-on-secondary: 252 248 240;
+  --aa-on-secondary-container: 105 57 18;
+  --aa-tertiary: 124 86 9;
+  --aa-tertiary-container: 242 185 80;
+  --aa-on-tertiary-container: 61 40 0;
+  --aa-error: 166 58 49;
+  --aa-error-container: 246 181 173;
+  --aa-on-error-container: 93 19 13;
+  --aa-background: 246 239 226;
+  --aa-on-background: 59 47 36;
+  --aa-surface: 246 239 226;
+  --aa-surface-bright: 251 246 236;
+  --aa-surface-dim: 223 212 191;
+  --aa-surface-lowest: 252 248 240;
+  --aa-surface-low: 239 230 213;
+  --aa-surface-container: 232 222 203;
+  --aa-surface-high: 223 212 190;
+  --aa-surface-highest: 213 200 176;
+  --aa-on-surface: 59 47 36;
+  --aa-on-surface-variant: 107 91 75;
+  --aa-outline: 140 122 103;
+  --aa-outline-variant: 200 185 163;
+  --aa-inverse-surface: 38 29 21;
+}
+
+:root {
   /* Bottom nav height — used by docks and padding helpers.
      Set to 0 on desktop where the nav is hidden. */
   --bottom-nav-h: 68px;
@@ -38,8 +150,8 @@ button, a { -webkit-tap-highlight-color: transparent; }
 .safe-top    { padding-top: var(--safe-top); }
 
 body {
-  background-color: theme('colors.surface');
-  color: theme('colors.on-surface');
+  background-color: rgb(var(--aa-surface));
+  color: rgb(var(--aa-on-surface));
   font-family: 'Work Sans', sans-serif;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
@@ -67,7 +179,7 @@ body {
 /* Active-sentence highlight — warm amber per DESIGN.md §5 "Active Highlight" */
 .active-text {
   background-color: rgba(248, 160, 16, 0.28);
-  color: theme('colors.on-surface');
+  color: rgb(var(--aa-on-surface));
   border-radius: 0.25rem;
   padding: 0 0.15rem;
   box-decoration-break: clone;
@@ -75,12 +187,32 @@ body {
   transition: background-color 220ms ease;
 }
 
+[data-theme="dark"] .active-text {
+  background-color: rgba(248, 160, 16, 0.30);
+  color: rgb(var(--aa-on-surface));
+}
+
+[data-theme="sepia"] .active-text {
+  background-color: rgba(217, 130, 18, 0.26);
+  color: rgb(var(--aa-on-surface));
+}
+
 /* Glassmorphism for the floating Audio Curator dock (DESIGN.md §2) */
 .glass-dock {
-  background: rgba(244, 243, 250, 0.78);
+  background: rgb(var(--aa-surface-low) / 0.80);
   backdrop-filter: blur(18px) saturate(140%);
   -webkit-backdrop-filter: blur(18px) saturate(140%);
-  box-shadow: 0 16px 48px -8px rgba(48, 50, 59, 0.08);
+  box-shadow: 0 16px 48px -8px rgba(48, 50, 59, 0.10);
+}
+
+[data-theme="dark"] .glass-dock {
+  background: rgb(var(--aa-surface-low) / 0.84);
+  box-shadow: 0 16px 48px -8px rgba(0, 0, 0, 0.45);
+}
+
+[data-theme="sepia"] .glass-dock {
+  background: rgb(var(--aa-surface-low) / 0.86);
+  box-shadow: 0 16px 48px -8px rgba(59, 47, 36, 0.14);
 }
 
 /* Scrubber — thick track, no thin lines */
@@ -88,7 +220,7 @@ input[type="range"].scrubber {
   -webkit-appearance: none;
   appearance: none;
   height: 8px;
-  background: theme('colors.surface-container-highest');
+  background: rgb(var(--aa-surface-highest));
   border-radius: 9999px;
   outline: none;
 }
@@ -98,28 +230,28 @@ input[type="range"].scrubber::-webkit-slider-thumb {
   width: 16px;
   height: 16px;
   border-radius: 9999px;
-  background: theme('colors.surface-container-lowest');
-  box-shadow: 0 4px 12px -2px rgba(48, 50, 59, 0.25);
+  background: rgb(var(--aa-surface-lowest));
+  box-shadow: 0 4px 12px -2px rgba(0, 0, 0, 0.25);
   cursor: pointer;
-  border: 2px solid theme('colors.secondary');
+  border: 2px solid rgb(var(--aa-secondary));
 }
 input[type="range"].scrubber::-moz-range-thumb {
   width: 16px;
   height: 16px;
   border-radius: 9999px;
-  background: theme('colors.surface-container-lowest');
-  box-shadow: 0 4px 12px -2px rgba(48, 50, 59, 0.25);
+  background: rgb(var(--aa-surface-lowest));
+  box-shadow: 0 4px 12px -2px rgba(0, 0, 0, 0.25);
   cursor: pointer;
-  border: 2px solid theme('colors.secondary');
+  border: 2px solid rgb(var(--aa-secondary));
 }
 
 /* Quiet scrollbars — whisper minimalism */
 ::-webkit-scrollbar { width: 8px; height: 8px; }
 ::-webkit-scrollbar-track { background: transparent; }
 ::-webkit-scrollbar-thumb {
-  background: theme('colors.surface-container-highest');
+  background: rgb(var(--aa-surface-highest));
   border-radius: 9999px;
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: theme('colors.outline-variant');
+  background: rgb(var(--aa-outline-variant));
 }
