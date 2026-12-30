@@ -1,4 +1,5 @@
 import React from 'react';
+import { Icon } from './Icon';
 import type { ModelStatus, ProgressEvent as TtsProgressEvent } from '../tts';
 
 export const ModelStatusBanner: React.FC<{
@@ -24,12 +25,7 @@ export const ModelStatusBanner: React.FC<{
     >
       {isLoading ? (
         <>
-          <span
-            className="material-symbols-outlined text-[18px] animate-spin"
-            style={{ animationDuration: '1.4s' }}
-          >
-            progress_activity
-          </span>
+          <Icon name="progress_activity" className="text-[18px] animate-spin [animation-duration:1.4s]" />
           <div className="flex-1 min-w-0">
             <div className="font-medium leading-snug">
               {pct === 0 ? 'Loading voice model…' : `Downloading voice — ${pct}%`}
@@ -52,7 +48,7 @@ export const ModelStatusBanner: React.FC<{
         </>
       ) : (
         <>
-          <span className="material-symbols-outlined text-[18px]">error_outline</span>
+          <Icon name="error_outline" className="text-[18px]" />
           <div className="flex-1 min-w-0">
             <div className="font-medium">Voice model failed to load</div>
             {error && <div className="text-xs opacity-70 truncate mt-0.5">{error}</div>}

@@ -17,11 +17,40 @@ export function splitSentences(text) {
 }
 
 /**
+ * OCR text and headings can span pages before the next full stop. Prefer a
+ * natural clause or word break and only hard-wrap truly unbroken words.
+ */
+function splitLongSentence(sentence, limit) {
+  const parts = [];
+  let start = 0;
+  while (sentence.length - start > limit) {
+    let end = start + limit;
+    const window = sentence.slice(start, end + 1);
+    const word = window.lastIndexOf(' ');
+    let clause = -1;
+    for (const match of window.matchAll(/[,;:–—] /gu)) clause = match.index + 1;
+    if (clause >= limit / 2) end = start + clause;
+    else if (word > 0) end = start + word;
+    else if (/[\uD800-\uDBFF]/.test(sentence[end - 1])) end--;
+    parts.push(sentence.slice(start, end));
+    start = end + (sentence[end] === ' ' ? 1 : 0);
+  }
+  if (start < sentence.length) parts.push(sentence.slice(start));
+  return parts;
+}
+
+export function boundSentences(sentences, limit) {
+  return sentences.flatMap((s) => s.length > limit ? splitLongSentence(s, limit) : s);
+}
+
+/**
  * Pack consecutive short sentences into ~320-char chunks for Kokoro jobs.
  * Keeping chunk 0 as a single sentence preserves instant time-to-first-audio
  * while packing subsequent sentences cuts ONNX invocations by ~3x.
  */
 export function packJobChunks(sentences, maxChars = 320) {
+  maxChars = Math.max(2, Math.min(500, Math.floor(maxChars) || 320));
+  sentences = boundSentences(sentences, maxChars);
   if (sentences.length <= 1) return sentences;
   const chunks = [sentences[0]];
   let buf = '';

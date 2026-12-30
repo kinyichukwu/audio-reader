@@ -13,6 +13,8 @@ const INITIAL_CAPS: ServerCapabilities = {
   fastTts: false,
   mlxGpu: false,
   ffmpeg: false,
+  m4b: false,
+  ocr: null,
 };
 
 export function useServerCapabilities() {
@@ -32,6 +34,8 @@ export function useServerCapabilities() {
           fastTts?: boolean;
           mlxGpu?: boolean;
           ffmpeg?: boolean;
+          m4b?: boolean;
+          ocr?: ServerCapabilities['ocr'];
         };
         if (cancelled) return;
         setServerCaps({
@@ -39,6 +43,8 @@ export function useServerCapabilities() {
           fastTts: Boolean(data.fastTts),
           mlxGpu: Boolean(data.mlxGpu),
           ffmpeg: Boolean(data.ffmpeg),
+          m4b: Boolean(data.m4b),
+          ocr: data.ocr ?? null,
         });
 
         const host = window.location.hostname;

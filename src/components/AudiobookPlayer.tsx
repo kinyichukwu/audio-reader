@@ -1,17 +1,20 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { apiUrl, isJsonResponse } from '../api';
 import { assembleWav, type JobRecord } from '../jobs';
+import { VOICES } from '../types';
 import { Icon } from './Icon';
 
 const SPEED_OPTIONS = [0.75, 1, 1.25, 1.5, 1.75, 2] as const;
 
-type SleepMode = 'off' | 15 | 30 | 45 | 'end';
+type SleepMode = 'off' | 15 | 30 | 45 | 'chapter' | 'end';
+interface AudioChapter { title: string; startMs: number; endMs: number }
 
 const SLEEP_OPTIONS: Array<{ value: SleepMode; label: string }> = [
   { value: 'off', label: 'Off' },
   { value: 15, label: '15m' },
   { value: 30, label: '30m' },
   { value: 45, label: '45m' },
+  { value: 'chapter', label: 'End of chapter' },
   { value: 'end', label: 'End of track' },
 ];
 
@@ -108,6 +111,12 @@ export const AudiobookPlayer: React.FC<{
   });
 
   const [sleepMode, setSleepMode] = useState<SleepMode>('off');
+  const [chapters, setChapters] = useState<AudioChapter[]>([]);
+  const chapterIndex = useMemo(() => {
+    const next = chapters.findIndex(c => c.startMs > currentTime * 1000);
+    return Math.max(0, (next === -1 ? chapters.length : next) - 1);
+  }, [chapters, currentTime]);
+  const sleepAt = useRef<number | null>(null);
   const [sleepRemainingSec, setSleepRemainingSec] = useState<number>(0);
 
   const cleanTitle = useMemo(
@@ -146,7 +155,7 @@ export const AudiobookPlayer: React.FC<{
     if (isServerSource) {
       setObjectUrl(null);
       setServerFormat(null);
-      fetch(apiUrl('/api/capabilities'))
+      fetch(apiUrl('/api/health'))
         .then(async (res) => {
           if (!active) return;
           if (isJsonResponse(res)) {
@@ -264,6 +273,7 @@ export const AudiobookPlayer: React.FC<{
   }, [sleepMode]);
 
   const handleSleepSelect = (mode: SleepMode) => {
+    sleepAt.current = mode === 'chapter' ? chapters[chapterIndex].endMs / 1000 : null;
     setSleepMode(mode);
     if (typeof mode === 'number') {
       setSleepRemainingSec(mode * 60);
@@ -371,6 +381,17 @@ export const AudiobookPlayer: React.FC<{
 
     if (audioSrc && restoredForSrcRef.current !== audioSrc) {
       restoredForSrcRef.current = audioSrc;
+      if (isServerSource) {
+        // MP3 slice padding is known only after the stream is assembled.
+        void fetch(apiUrl(`/api/jobs/${job.serverJobId}`))
+          .then(res => isJsonResponse(res) ? res.json() : null)
+          .then(detail => {
+            if (!detail || restoredForSrcRef.current !== audioSrc) return;
+            const timeline = serverFormat === 'mp3' ? detail.mp3Chapters ?? detail.chapters : detail.chapters;
+            setChapters(Array.isArray(timeline) ? timeline : []);
+          })
+          .catch(() => { /* Playback works without a timeline on older servers. */ });
+      }
       const saved = readSavedPosition(posKey);
       if (saved) {
         if (saved.playbackRate > 0) {
@@ -391,6 +412,16 @@ export const AudiobookPlayer: React.FC<{
     const audio = audioRef.current;
     if (!audio) return;
     const t = audio.currentTime;
+    if (sleepAt.current !== null && t >= sleepAt.current) {
+      const end = sleepAt.current;
+      sleepAt.current = null;
+      audio.pause();
+      audio.currentTime = end;
+      setSleepMode('off');
+      setCurrentTime(end);
+      persistPosition(end);
+      return;
+    }
     setCurrentTime(t);
     if (Number.isFinite(audio.duration) && audio.duration > 0 && audio.duration !== duration) {
       setDuration(audio.duration);
@@ -429,13 +460,17 @@ export const AudiobookPlayer: React.FC<{
         aria-hidden="true"
       />
 
-      <div className="relative z-10 w-full md:max-w-lg bg-surface-container-lowest text-on-surface rounded-t-3xl md:rounded-3xl p-6 shadow-2xl border border-outline-variant/25 safe-bottom">
+      <div className="relative z-10 w-full max-h-[95dvh] overflow-y-auto md:max-w-lg bg-surface-container-lowest text-on-surface rounded-t-3xl md:rounded-3xl p-6 shadow-2xl border border-outline-variant/25 pb-[calc(1.5rem+var(--safe-bottom))]">
         {/* Header */}
         <div className="flex items-start justify-between gap-3">
           <div className="flex items-center gap-3 min-w-0">
-            <div className="w-11 h-11 rounded-2xl bg-secondary-container text-on-secondary-container flex items-center justify-center shrink-0">
-              <Icon name="headphones" className="text-[22px]" />
-            </div>
+            {job.cover ? (
+              <img src={job.cover} alt="" className="w-12 h-16 rounded-lg object-cover shadow-ambient shrink-0" />
+            ) : (
+              <div className="w-11 h-11 rounded-2xl bg-secondary-container text-on-secondary-container flex items-center justify-center shrink-0">
+                <Icon name="headphones" className="text-[22px]" />
+              </div>
+            )}
             <div className="min-w-0">
               <div className="text-[10px] tracking-widest uppercase font-label text-secondary font-semibold">
                 Audiobook Player
@@ -444,7 +479,7 @@ export const AudiobookPlayer: React.FC<{
                 {cleanTitle}
               </h2>
               <div className="text-[11px] font-label text-on-surface-variant flex items-center gap-2">
-                <span>{job.engine === 'fast' ? 'Fast Engine' : `Kokoro · ${job.voice}`}</span>
+                <span>{job.engine === 'fast' ? 'Fast Engine' : `Kokoro · ${VOICES.find(v => v.id === job.voice)?.name ?? job.voice}`}</span>
                 {isServerSource && serverFormat && (
                   <span className="uppercase px-1.5 py-0.5 rounded bg-surface-container text-[10px]">
                     {serverFormat}
@@ -479,7 +514,8 @@ export const AudiobookPlayer: React.FC<{
           onEnded={() => {
             setIsPlaying(false);
             persistPosition(0);
-            if (sleepMode === 'end') {
+            if (sleepMode === 'end' || sleepMode === 'chapter') {
+              sleepAt.current = null;
               setSleepMode('off');
               setSleepRemainingSec(0);
             }
@@ -501,6 +537,27 @@ export const AudiobookPlayer: React.FC<{
               Retry
             </button>
           </div>
+        )}
+
+        {chapters.length > 1 && (
+          <select
+            aria-label="Go to chapter"
+            value={chapterIndex}
+            className="mt-5 w-full rounded-xl bg-surface-container-low px-3 py-3 text-sm font-label font-medium text-on-surface"
+            onChange={event => {
+              const chapter = chapters[Number(event.target.value)];
+              const audio = audioRef.current;
+              if (!audio || !chapter) return;
+              if (sleepMode === 'chapter') sleepAt.current = chapter.endMs / 1000;
+              audio.currentTime = chapter.startMs / 1000;
+              setCurrentTime(audio.currentTime);
+              persistPosition(audio.currentTime);
+            }}
+          >
+            {chapters.map((chapter, index) => (
+              <option key={index} value={index}>{formatAudioTime(chapter.startMs / 1000)} · {chapter.title}</option>
+            ))}
+          </select>
         )}
 
         {/* Scrubber & Time */}
@@ -615,7 +672,7 @@ export const AudiobookPlayer: React.FC<{
             )}
           </div>
           <div className="flex flex-wrap gap-1.5">
-            {SLEEP_OPTIONS.map((opt) => {
+            {SLEEP_OPTIONS.filter(opt => opt.value !== 'chapter' || chapters.length > 1).map((opt) => {
               const active = sleepMode === opt.value;
               return (
                 <button

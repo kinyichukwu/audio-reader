@@ -9,15 +9,16 @@ import { open, rename, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import {
   FAST_SAMPLE_RATE,
-  assembleMp3WithFfmpeg,
   buildWavHeader,
+  createMp3Encoder,
   float32ToInt16Buffer,
   int16BufferToFloat32,
   packFastChunks,
   resolveMacVoice,
   synthesizeMacChunk,
 } from './fast-tts.js';
-import { clampSpeed, packJobChunks, sanitizeDownloadStem, splitSentences } from './text.js';
+import { clampSpeed, packJobChunks, sanitizeDownloadStem } from './text.js';
+import { assembleM4b, chapterTimeline, decodeCover, DEFAULT_GAP_MS, packAudiobook } from './m4b.js';
 
 function makeJobId() {
   const a = Math.floor(Math.random() * 0xffffffff).toString(36);
@@ -88,12 +89,21 @@ function waitForDrainOrClose(res) {
   });
 }
 
-function jobSnapshot(job) {
+function m4bAvailable(job, capabilities) {
+  const complete = job.status !== 'done' || job.completed === job.sentences.length;
+  return Boolean(job.m4bPath || (capabilities.ffmpeg && !job.failed && complete));
+}
+
+function jobSnapshot(job, capabilities) {
   return {
     jobId: job.id,
     engine: job.engine,
     serverDownload: true,
     hasMp3: Boolean(job.mp3Path),
+    hasM4b: Boolean(job.m4bPath),
+    m4bAvailable: m4bAvailable(job, capabilities),
+    chapters: job.chapters ?? chapterTimeline(job),
+    mp3Chapters: job.mp3Chapters,
     voice: job.voice,
     speed: job.speed ?? 1,
     title: job.title,
@@ -121,7 +131,29 @@ export function createJobsService({
 }) {
   const jobs = new Map();
 
-  function ensureJobMp3(job, silenceMs = 150) {
+  function makeMp3Encoder(job, chunks, silenceMs, progressive = false) {
+    return createMp3Encoder({
+      ffmpegPath: getCapabilities().ffmpegPath,
+      jobDir: job.dir,
+      chunks,
+      sampleRate: chunks.find(Boolean)?.sampleRate || job.sampleRate || FAST_SAMPLE_RATE,
+      silenceMs,
+      outMp3Path: join(job.dir, 'output.mp3'),
+      progressive,
+      onPadding: (padding) => { job.mp3Chapters = chapterTimeline(job, padding, silenceMs); },
+    });
+  }
+
+  function dispatchJob(job, useFast) {
+    if (job.cancelled) return;
+    if (getCapabilities().ffmpeg && job.chunks.length >= 32) {
+      job.mp3Encoder = makeMp3Encoder(job, job.chunks, DEFAULT_GAP_MS, true);
+    }
+    if (useFast) dispatchFastJob(job);
+    else dispatchKokoroJob(job);
+  }
+
+  function ensureJobMp3(job, silenceMs = DEFAULT_GAP_MS) {
     if (job.mp3Path) return Promise.resolve(job.mp3Path);
     if (job.mp3Promise) return job.mp3Promise;
     const capabilities = getCapabilities();
@@ -132,18 +164,9 @@ export function createJobsService({
     if (!readyChunks.length) {
       return Promise.reject(new Error('No audio chunks available for this job.'));
     }
-    const outMp3Path = join(job.dir, 'output.mp3');
-    const sampleRate = readyChunks[0].sampleRate || job.sampleRate || FAST_SAMPLE_RATE;
     const t0 = Date.now();
-    job.mp3Promise = assembleMp3WithFfmpeg({
-      ffmpegPath: capabilities.ffmpegPath,
-      jobDir: job.dir,
-      chunks: readyChunks,
-      sampleRate,
-      silenceMs,
-      bitRate: '96k',
-      outMp3Path,
-    })
+    job.mp3Encoder ??= makeMp3Encoder(job, readyChunks, silenceMs);
+    job.mp3Promise = job.mp3Encoder.finish()
       .then(async (p) => {
         console.log(
           `[server] job ${job.id} ffmpeg MP3 assembled in ${((Date.now() - t0) / 1000).toFixed(1)}s`,
@@ -159,13 +182,47 @@ export function createJobsService({
       .catch((err) => {
         job.mp3Promise = null;
         throw err;
-      });
+      })
+      .finally(() => { job.mp3Encoder = null; });
     return job.mp3Promise;
+  }
+
+  // A HEAD, a browser download and another device can all share one encode.
+  function ensureJobM4b(job) {
+    if (job.m4bPath) return Promise.resolve(job.m4bPath);
+    if (job.m4bPromise) return job.m4bPromise;
+    job.m4bProgress = 0;
+    job.m4bError = null;
+    job.m4bPromise = assembleM4b(job, getCapabilities().ffmpegPath, (progress) => {
+      job.m4bProgress = progress;
+    }).then((path) => {
+      job.m4bPath = path;
+      job.m4bProgress = 1;
+      return path;
+    }).catch((err) => {
+      job.m4bError = err;
+      job.m4bPromise = null;
+      throw err;
+    });
+    return job.m4bPromise;
+  }
+
+  function canEncodeM4b(job, res) {
+    if (job.status !== 'done' || job.failed || job.completed !== job.sentences.length) {
+      res.status(409).json({ error: 'Complete all audio chunks before exporting an M4B.' });
+      return false;
+    }
+    if (!m4bAvailable(job, getCapabilities())) {
+      res.status(503).json({ error: 'M4B export requires ffmpeg on the server.' });
+      return false;
+    }
+    return true;
   }
 
   function maybeFinishJob(job) {
     if (job.completed + job.failed !== job.sentences.length) return;
     job.status = job.failed > 0 && job.completed === 0 ? 'error' : 'done';
+    job.chapters = chapterTimeline(job);
     job.finishedAt = Date.now();
     const elapsedSec = ((job.finishedAt - job.createdAt) / 1000).toFixed(1);
     console.log(
@@ -191,7 +248,7 @@ export function createJobsService({
 
     const capabilities = getCapabilities();
     if (job.status === 'done' && capabilities.ffmpeg && job.completed > 0) {
-      ensureJobMp3(job, 150).catch((err) => {
+      ensureJobMp3(job).catch((err) => {
         console.warn(`[server] background MP3 assembly for ${job.id} failed:`, err.message);
       });
     }
@@ -199,6 +256,12 @@ export function createJobsService({
 
   function recordChunkFailure(job, idx, err) {
     if (job.cancelled || job.status === 'cancelled') return;
+    // Failed chunks change the layout of a partial MP3. Never reuse slices
+    // prepared against the original chunk indices for that partial export.
+    if (job.mp3Encoder) {
+      void job.mp3Encoder.cancel();
+      job.mp3Encoder = null;
+    }
     job.state[idx] = 'failed';
     job.errors[idx] = err?.message || String(err);
     job.failed += 1;
@@ -262,6 +325,7 @@ export function createJobsService({
             sampleRate,
           };
           job.state[idx] = 'done';
+          job.mp3Encoder?.chunkReady(idx);
           job.completed += 1;
           job.totalAudioSec += durationSec;
           if (job.completed % 10 === 0 && job.completed + job.failed < job.sentences.length) {
@@ -327,6 +391,7 @@ export function createJobsService({
             sampleRate: res.sampleRate,
           };
           job.state[idx] = 'done';
+          job.mp3Encoder?.chunkReady(idx);
           job.completed += 1;
           job.totalAudioSec += res.durationSec;
           if (job.completed % 10 === 0 && job.completed + job.failed < job.sentences.length) {
@@ -371,7 +436,7 @@ export function createJobsService({
       throw err;
     }
     if (job.status === 'running') {
-      return jobSnapshot(job);
+      return jobSnapshot(job, getCapabilities());
     }
 
     const capabilities = getCapabilities();
@@ -396,10 +461,21 @@ export function createJobsService({
     if (job.sentences.length > 0 && job.completed === job.sentences.length) {
       job.status = 'done';
       maybeFinishJob(job);
-      return jobSnapshot(job);
+      return jobSnapshot(job, capabilities);
     }
 
     job.status = 'running';
+    // A previous partial export cannot be served after missing chunks are filled.
+    if (job.mp3Promise || job.mp3Path) {
+      await job.mp3Encoder?.cancel();
+      await job.mp3Promise?.catch(() => {});
+      await unlink(join(job.dir, 'output.mp3')).catch(() => {});
+      job.mp3Promise = null;
+      job.mp3Path = null;
+      job.mp3Chapters = undefined;
+      job.chapters = undefined;
+    }
+    if (job.cancelled) throw Object.assign(new Error('Job was cancelled.'), { status: 409 });
     job.cancelled = false;
     job.finishedAt = null;
     job.abortController = new AbortController();
@@ -408,10 +484,9 @@ export function createJobsService({
     console.log(
       `[server] job ${job.id} resuming (${job.engine}) ${job.completed}/${job.sentences.length} already done`,
     );
-    if (useFast) dispatchFastJob(job);
-    else dispatchKokoroJob(job);
+    dispatchJob(job, useFast);
 
-    return jobSnapshot(job);
+    return jobSnapshot(job, capabilities);
   }
 
   const router = express.Router();
@@ -432,16 +507,23 @@ export function createJobsService({
       return res.status(503).json({ error: 'Worker pool is still warming.' });
     }
 
-    const rawSentences = splitSentences(text);
-    if (!rawSentences.length) {
+    const { sentences, chapterStarts } = packAudiobook(text, req.body.chapters, (pieces) => useFast
+      ? packFastChunks(pieces, fastWorkers)
+      : packJobChunks(pieces, jobChunkChars));
+    if (!sentences.length) {
       return res.status(400).json({ error: 'No speakable sentences found in text.' });
     }
-    const sentences = useFast
-      ? packFastChunks(rawSentences, fastWorkers)
-      : packJobChunks(rawSentences, jobChunkChars);
 
     const id = makeJobId();
-    const jobDir = await store.ensureJobDir(id);
+    const cover = decodeCover(req.body.cover);
+    let jobDir;
+    try {
+      jobDir = await store.ensureJobDir(id);
+      if (cover) await writeFile(join(jobDir, 'cover.' + cover.type), cover.data);
+    } catch (err) {
+      console.error('[server] cannot create audiobook job:', err);
+      return res.status(500).json({ error: 'Cannot write audiobook files to disk.' });
+    }
     const safeTitle = String(title).slice(0, 200);
     const safePdfName = String(
       pdfName || (safeTitle.toLowerCase().endsWith('.pdf') ? safeTitle : `${safeTitle}.pdf`),
@@ -456,6 +538,8 @@ export function createJobsService({
       speed: resolvedSpeed,
       title: safeTitle,
       pdfName: safePdfName,
+      chapterStarts,
+      coverType: cover?.type,
       sentences,
       chunks: new Array(sentences.length).fill(null),
       state: new Array(sentences.length).fill('pending'),
@@ -481,14 +565,14 @@ export function createJobsService({
     console.log(
       `[server] job ${id} created engine=${resolvedEngine} voice=${voice} speed=${resolvedSpeed} chunks=${sentences.length} title="${job.title}"`,
     );
-    if (useFast) dispatchFastJob(job);
-    else dispatchKokoroJob(job);
+    dispatchJob(job, useFast);
 
     res.json({
       jobId: id,
       engine: resolvedEngine,
       serverDownload: true,
       ffmpeg: capabilities.ffmpeg,
+      m4bAvailable: m4bAvailable(job, capabilities),
       voice,
       speed: resolvedSpeed,
       title: job.title,
@@ -502,6 +586,7 @@ export function createJobsService({
   });
 
   router.get('/', (_req, res) => {
+    const capabilities = getCapabilities();
     res.json({
       jobs: Array.from(jobs.values())
         .sort((a, b) => b.createdAt - a.createdAt)
@@ -510,6 +595,8 @@ export function createJobsService({
           engine: j.engine,
           serverDownload: true,
           hasMp3: Boolean(j.mp3Path),
+          hasM4b: Boolean(j.m4bPath),
+          m4bAvailable: m4bAvailable(j, capabilities),
           title: j.title,
           pdfName: j.pdfName,
           voice: j.voice,
@@ -529,7 +616,23 @@ export function createJobsService({
   router.get('/:id', (req, res) => {
     const job = jobs.get(req.params.id);
     if (!job) return res.status(404).json({ error: 'job not found' });
-    res.json(jobSnapshot(job));
+    res.json(jobSnapshot(job, getCapabilities()));
+  });
+
+  // Polling avoids holding a browser request open for a multi-hour book.
+  router.post('/:id/m4b', (req, res) => {
+    const job = jobs.get(req.params.id);
+    if (!job) return res.status(404).json({ error: 'job not found' });
+    if (!canEncodeM4b(job, res)) return;
+    if (job.m4bPath) return res.json({ progress: 1 });
+    if (job.m4bError) {
+      job.m4bError = null; // A later export attempt can retry.
+      return res.status(500).json({ error: 'M4B encoding failed. Check ffmpeg and available disk space.' });
+    }
+    if (!job.m4bPromise) {
+      ensureJobM4b(job).catch((err) => console.error('[server] M4B export failed:', err.message));
+    }
+    res.status(202).json({ progress: job.m4bProgress });
   });
 
   router.post('/:id/resume', async (req, res) => {
@@ -650,16 +753,27 @@ export function createJobsService({
     ).toLowerCase();
     const canServeMp3 = Boolean(job.mp3Path) || capabilities.ffmpeg;
     const format = requestedFormat === 'mp3' && canServeMp3 ? 'mp3' : 'wav';
-    const silenceMs = Math.max(0, Math.min(2000, Number(req.query.silenceMs ?? 150) || 0));
+    const silenceMs = Math.max(0, Math.min(2000, Number(req.query.silenceMs ?? DEFAULT_GAP_MS) || 0));
     const stem = sanitizeDownloadStem(job.title);
     const disposition = req.query.inline === '1' ? 'inline' : 'attachment';
+    const setFileHeaders = (ext, mime) => {
+      // Express handles non-Latin titles with an RFC 5987 filename.
+      res.attachment(stem + '.' + ext);
+      res.set('Content-Disposition', res.get('Content-Disposition').replace(/^attachment/, disposition));
+      res.set('Content-Type', mime);
+      res.set('Accept-Ranges', 'bytes');
+    };
 
     try {
+      if (requestedFormat === 'm4b') {
+        if (!canEncodeM4b(job, res)) return;
+        const m4bPath = await ensureJobM4b(job);
+        setFileHeaders('m4b', 'audio/mp4');
+        return res.sendFile(m4bPath);
+      }
       if (format === 'mp3') {
         const mp3Path = await ensureJobMp3(job, silenceMs);
-        res.set('Accept-Ranges', 'bytes');
-        res.set('Content-Type', 'audio/mpeg');
-        res.set('Content-Disposition', `${disposition}; filename="${stem}.mp3"`);
+        setFileHeaders('mp3', 'audio/mpeg');
         res.sendFile(mp3Path);
         return;
       }
@@ -713,9 +827,7 @@ export function createJobsService({
         }
       }
 
-      res.set('Content-Type', 'audio/wav');
-      res.set('Accept-Ranges', 'bytes');
-      res.set('Content-Disposition', `${disposition}; filename="${stem}.wav"`);
+      setFileHeaders('wav', 'audio/wav');
 
       const rangeHeader = req.headers.range;
       let start = 0;
@@ -812,6 +924,8 @@ export function createJobsService({
     }
     job.subscribers.clear();
     jobs.delete(job.id);
+    await job.mp3Encoder?.cancel();
+    await job.m4bPromise?.catch(() => {});
     await store.deleteJobDir(job.id);
     console.log(`[server] job ${job.id} deleted (dropped ${dropped} queued chunks)`);
     res.json({ ok: true });

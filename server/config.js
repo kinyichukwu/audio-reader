@@ -69,9 +69,14 @@ export const FAST_WORKERS = Math.max(
   1,
   Number(process.env.FAST_WORKERS || Math.min(10, Math.max(2, CPU_COUNT))),
 );
-// Number of pipelined requests allowed in flight to mlx-worker.py (chunk N+1
-// phonemizes on CPU while chunk N renders on Metal GPU).
-export const MLX_INFLIGHT = Math.max(1, Number(process.env.MLX_INFLIGHT || 2));
+// Two waves keep the next batch phonemizing during Metal inference. Setting
+// MLX_BATCH_SIZE=0 selects the original single-request mlx-audio model call.
+function boundedInteger(name, fallback, min, max) {
+  const n = Number(process.env[name] || fallback);
+  return Number.isInteger(n) ? Math.max(min, Math.min(max, n)) : fallback;
+}
+export const MLX_BATCH_SIZE = boundedInteger('MLX_BATCH_SIZE', 2, 0, 4);
+export const MLX_INFLIGHT = boundedInteger('MLX_INFLIGHT', Math.max(2, 2 * MLX_BATCH_SIZE), 1, 16);
 
 export const SHIPPED_VOICES = [
   'af_heart', 'af_alloy', 'af_aoede', 'af_bella', 'af_jessica', 'af_kore',

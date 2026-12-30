@@ -1,3 +1,5 @@
+import { PronunciationEditor } from '../components/PronunciationEditor';
+import { AudioFormatPicker, type FormatOptions } from '../components/AudioFormatPicker';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { QRCodeSVG } from 'qrcode.react';
 import { clearTerminalJobs } from '../jobs';
@@ -34,6 +36,8 @@ const STATUS_COLOR: Record<ModelStatus, string> = {
 };
 
 export const SettingsView: React.FC<{
+  formatOptions: FormatOptions;
+  ocr: 'vision' | 'tesseract' | null;
   settings: Settings;
   onChange: (patch: Partial<Settings>) => void;
   modelStatus: ModelStatus;
@@ -47,6 +51,8 @@ export const SettingsView: React.FC<{
   mlxGpuAvailable: boolean;
   onStopBookPlayback?: () => void;
 }> = ({
+  formatOptions,
+  ocr,
   settings,
   onChange,
   modelStatus,
@@ -94,8 +100,9 @@ export const SettingsView: React.FC<{
   }, []);
 
   const handlePreviewVoice = useCallback(
-    async (voiceId: string) => {
-      if (previewVoiceId === voiceId && previewState !== 'idle') {
+    async (voiceId: string, sample?: string) => {
+      const previewId = sample !== undefined ? 'dictionary' : voiceId;
+      if (previewVoiceId === previewId && previewState !== 'idle') {
         stopPreview();
         return;
       }
@@ -112,7 +119,7 @@ export const SettingsView: React.FC<{
       player.unlock();
 
       setPreviewError(null);
-      setPreviewVoiceId(voiceId);
+      setPreviewVoiceId(previewId);
       setPreviewState('loading');
 
       try {
@@ -122,7 +129,7 @@ export const SettingsView: React.FC<{
         }
         if (!mountedRef.current || previewRunIdRef.current !== runId) return;
 
-        const blob = await engine.generate(PREVIEW_SAMPLE, voiceId, settings.speed);
+        const blob = await engine.generate(sample ?? PREVIEW_SAMPLE, voiceId, settings.speed);
         if (!mountedRef.current || previewRunIdRef.current !== runId) return;
 
         const buffer = await player.decode(blob);
@@ -187,6 +194,14 @@ export const SettingsView: React.FC<{
           </div>
         </div>
       )}
+
+      <PronunciationEditor
+        rules={settings.pronunciations}
+        onSave={pronunciations => onChange({ pronunciations })}
+        onPreview={sample => void handlePreviewVoice(settings.voice, sample)}
+        previewing={previewVoiceId === 'dictionary' ? previewState : 'idle'}
+        error={previewError}
+      />
 
       <section className="grid grid-cols-12 gap-6 items-start">
         <div className="col-span-12 md:col-span-4">
@@ -305,21 +320,10 @@ export const SettingsView: React.FC<{
             <div className="text-[10px] tracking-widest uppercase font-label text-on-surface-variant mb-2">
               Auto-download format
             </div>
-            <div className="flex bg-surface-container-lowest rounded-full p-1">
-              {(['mp3', 'wav'] as const).map((fmt) => (
-                <button
-                  key={fmt}
-                  onClick={() => onChange({ preferredFormat: fmt })}
-                  className={`flex-1 py-1.5 rounded-full font-label text-xs transition-colors ${
-                    settings.preferredFormat === fmt
-                      ? 'bg-secondary text-on-secondary font-semibold'
-                      : 'text-on-surface-variant hover:text-on-surface'
-                  }`}
-                >
-                  {fmt === 'wav' ? 'WAV (lossless)' : 'MP3 (10× smaller, fast)'}
-                </button>
-              ))}
-            </div>
+            <AudioFormatPicker {...formatOptions} />
+            {!formatOptions.formats.includes('m4b') && (
+              <p className="text-xs text-on-surface-variant mt-2">M4B requires Auto mode and a local server with ffmpeg.</p>
+            )}
           </div>
 
           {fastTtsAvailable && (
@@ -572,6 +576,7 @@ export const SettingsView: React.FC<{
 
           <div className="space-y-2">
             {[
+              { label: 'Scanned PDFs', value: ocr === 'vision' ? 'Apple Vision' : ocr === 'tesseract' ? 'Tesseract' : 'OCR unavailable' },
               { label: 'Browser cache', value: 'IndexedDB (transformers-cache)' },
               { label: 'Model size', value: '~88 MB shared + ~510 KB / voice' },
               {

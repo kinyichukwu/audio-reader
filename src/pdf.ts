@@ -13,6 +13,7 @@ import * as pdfjsLib from 'pdfjs-dist';
 import type { PDFDocumentProxy, PDFPageProxy } from 'pdfjs-dist';
 import type { DocumentRecord } from './library';
 import type { ChapterInfo } from './types';
+import { recoverScans, type PdfImportOptions } from './pdfOcr';
 
 export interface PdfRawItem {
   str: string;
@@ -637,7 +638,8 @@ async function generatePdfThumbnail(pdf: PDFDocumentProxy): Promise<string> {
   let page: PDFPageProxy | null = null;
   try {
     page = await pdf.getPage(1);
-    const viewport = page.getViewport({ scale: 0.25 });
+    const { width, height } = page.getViewport({ scale: 1 });
+    const viewport = page.getViewport({ scale: Math.min(0.25, 512 / Math.max(width, height)) });
     canvas = document.createElement('canvas');
     canvas.width = viewport.width;
     canvas.height = viewport.height;
@@ -665,10 +667,16 @@ export function splitDocumentText(fullText: string): string[] {
 }
 
 /** Extract thumbnail, cleaned paragraphs, chapters, and sentence chunks from a PDF File. */
-export async function extractPdfDocument(file: File): Promise<DocumentRecord> {
+export async function extractPdfDocument(
+  file: File,
+  options: PdfImportOptions = {},
+): Promise<DocumentRecord> {
   let pdf: PDFDocumentProxy | null = null;
+  const { signal, onProgress, onWarning } = options;
   try {
+    signal?.throwIfAborted();
     let arrayBuffer: ArrayBuffer | null = await file.arrayBuffer();
+    signal?.throwIfAborted();
     pdf = await pdfjsLib.getDocument({ data: arrayBuffer }).promise;
     arrayBuffer = null;
 
@@ -677,7 +685,9 @@ export async function extractPdfDocument(file: File): Promise<DocumentRecord> {
     const pages: PdfPageLines[] = new Array(pdf.numPages);
     const BATCH_SIZE = 8;
     for (let start = 1; start <= pdf.numPages; start += BATCH_SIZE) {
+      signal?.throwIfAborted();
       const end = Math.min(pdf.numPages, start + BATCH_SIZE - 1);
+      onProgress?.(`Reading page ${end} of ${pdf.numPages}…`);
       const batch: Promise<void>[] = [];
       for (let i = start; i <= end; i++) {
         batch.push(
@@ -736,6 +746,8 @@ export async function extractPdfDocument(file: File): Promise<DocumentRecord> {
       await Promise.all(batch);
     }
 
+    const warning = await recoverScans(pdf, pages, extractLinesFromPageItems, options);
+    signal?.throwIfAborted();
     const cleanedPages = stripHeadersFootersAndPageNumbers(pages);
     const paragraphs = buildParagraphsFromPages(cleanedPages);
 
@@ -754,6 +766,9 @@ export async function extractPdfDocument(file: File): Promise<DocumentRecord> {
       textChunks.push(...sentences);
     }
 
+    if (textChunks.length === 0) {
+      throw new Error(warning ?? 'No readable text found. Try a clearer scan or a PDF with selectable text.');
+    }
     const chapters = await extractPdfOutlineChapters(
       pdf,
       pageStartSentenceIndex,
@@ -761,6 +776,8 @@ export async function extractPdfDocument(file: File): Promise<DocumentRecord> {
       pdf.numPages,
     );
 
+    signal?.throwIfAborted();
+    if (warning) onWarning?.(warning);
     const now = Date.now();
     return {
       id: `doc-${now}-${Math.random().toString(36).slice(2, 8)}`,

@@ -49,3 +49,6 @@ npm_cache
 server/models/
 server/.venv/
 server/data/
+
+# Python helper bytecode
+__pycache__/

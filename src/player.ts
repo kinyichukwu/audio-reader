@@ -28,6 +28,8 @@
  */
 
 export interface PlayHandle {
+  /** Playback offset inside this buffer, excluding any time spent queued. */
+  position: () => number;
   /** Sample-accurate time (in ctx.currentTime space) when this source ends. */
   endTime: number;
   /** Stop this source and detach listeners. Idempotent. */
@@ -43,6 +45,10 @@ export class WebAudioPlayer {
   private nextStart = 0;
   private unlocked = false;
 
+  get currentTime(): number {
+    return this.ctx?.currentTime ?? 0;
+  }
+
   /**
    * iOS "unlock" — MUST be called synchronously from a real user gesture
    * (touchend/click). Playing a 1-sample silent buffer inside the gesture
@@ -51,7 +57,7 @@ export class WebAudioPlayer {
    * operation (e.g. voice download) will be silently ignored.
    */
   unlock(): void {
-    if (this.unlocked) return;
+    if (this.unlocked && this.ctx?.state === 'running') return;
     try {
       // @ts-expect-error: webkitAudioContext for older iOS
       const AC: typeof AudioContext = window.AudioContext || window.webkitAudioContext;
@@ -82,7 +88,7 @@ export class WebAudioPlayer {
       this.gain.gain.value = 1;
       this.gain.connect(this.ctx.destination);
     }
-    if (this.ctx.state === 'suspended') {
+    if (this.ctx.state !== 'running') {
       try { await this.ctx.resume(); } catch { /* ignore */ }
     }
     return this.ctx;
@@ -95,9 +101,8 @@ export class WebAudioPlayer {
   async decode(blob: Blob): Promise<AudioBuffer> {
     const ctx = await this.ensureContext();
     const ab = await blob.arrayBuffer();
-    // decodeAudioData detaches the ArrayBuffer in some implementations;
-    // slice() gives us a safe copy and keeps the cached blob reusable.
-    return ctx.decodeAudioData(ab.slice(0));
+    // Blob.arrayBuffer() already returns a fresh, detachable buffer.
+    return ctx.decodeAudioData(ab);
   }
 
   /**
@@ -106,8 +111,9 @@ export class WebAudioPlayer {
    * handle with the precise end time so the caller can pre-schedule the
    * next sentence for gapless playback.
    */
-  async play(buffer: AudioBuffer, onEnded?: () => void): Promise<PlayHandle> {
+  async play(buffer: AudioBuffer, onEnded?: () => void, offset = 0, signal?: AbortSignal): Promise<PlayHandle> {
     const ctx = await this.ensureContext();
+    if (signal?.aborted) throw new DOMException('Playback stopped', 'AbortError');
     const source = ctx.createBufferSource();
     source.buffer = buffer;
     // Always keep AudioBufferSourceNode playbackRate at 1: speed is baked
@@ -117,13 +123,15 @@ export class WebAudioPlayer {
 
     const now = ctx.currentTime;
     const startAt = Math.max(now, this.nextStart);
-    const endAt = startAt + buffer.duration;
+    const from = Math.max(0, Math.min(buffer.duration, offset));
+    const endAt = startAt + buffer.duration - from;
 
-    source.start(startAt);
+    source.start(startAt, from);
     this.scheduled.add(source);
     this.nextStart = endAt;
 
     const handle: PlayHandle = {
+      position: () => Math.min(buffer.duration, from + Math.max(0, ctx.currentTime - startAt)),
       endTime: endAt,
       source,
       stop: () => {

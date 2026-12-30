@@ -3,7 +3,8 @@
  */
 
 import { DEFAULT_VOICE_ID, KOKORO_VOICES, normalizeVoiceId, type TTSBackendMode } from './tts';
-import type { JobEngine } from './jobs';
+import type { AudioFormat, JobEngine } from './jobs';
+import { normalizeRules, type Pronunciation } from './narration';
 import type { DocumentRecord } from './library';
 
 export type ViewName = 'dashboard' | 'library' | 'reader' | 'settings';
@@ -54,7 +55,8 @@ export interface Settings {
   speed: number;
   highlightColor: string;
   autoScroll: boolean;
-  preferredFormat: 'wav' | 'mp3';
+  preferredFormat: AudioFormat;
+  pronunciations: Pronunciation[];
   ttsBackend: TTSBackendMode;
   exportEngine: JobEngine;
   theme: ThemeMode;
@@ -65,6 +67,8 @@ export interface ServerCapabilities {
   fastTts: boolean;
   mlxGpu: boolean;
   ffmpeg: boolean;
+  m4b: boolean;
+  ocr: 'vision' | 'tesseract' | null;
 }
 
 export const VOICES: VoiceOption[] = KOKORO_VOICES.map((v) => ({
@@ -88,6 +92,7 @@ export const DEFAULT_SETTINGS: Settings = {
   highlightColor: 'rgba(248,160,16,0.28)',
   autoScroll: true,
   preferredFormat: 'mp3',
+  pronunciations: [],
   ttsBackend: 'auto',
   exportEngine: 'kokoro',
   theme: 'light',
@@ -111,6 +116,8 @@ export function loadSettings(): Settings {
       ...(parsed as Partial<Settings>),
     };
     merged.voice = normalizeVoiceId(merged.voice);
+    merged.pronunciations = normalizeRules(merged.pronunciations);
+    if (!['wav', 'mp3', 'm4b'].includes(merged.preferredFormat)) merged.preferredFormat = 'mp3';
     merged.theme = normalizeTheme((parsed as { theme?: unknown }).theme);
     return merged;
   } catch {

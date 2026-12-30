@@ -44,6 +44,7 @@ import { detectCapabilities, float32ToInt16Buffer } from './fast-tts.js';
 import { createIngestRouter } from './ingest-router.js';
 import { createJobsService } from './jobs-service.js';
 import { createLibraryRouter } from './library-router.js';
+import { createOcrRouter, detectOcrEngine } from './ocr-router.js';
 import { createPodcastRouter } from './podcast-router.js';
 import { createStore } from './store.js';
 import { clampSpeed, splitSentences } from './text.js';
@@ -146,6 +147,9 @@ function gzipMiddleware(req, res, next) {
 }
 
 const app = express();
+const host = process.env.HOST || undefined;
+const lanAddress = () => host && host !== '0.0.0.0' && host !== '::' ? null : getLanIp();
+const ocrEngine = await detectOcrEngine();
 app.use(
   cors({
     exposedHeaders: [
@@ -169,13 +173,15 @@ app.use((err, _req, res, next) => {
 /* -------------------------- Health & TTS -------------------------- */
 
 app.get('/api/health', (_req, res) => {
-  const lanIp = getLanIp();
+  const lanIp = lanAddress();
   res.json({
     ready: pool.isKokoroReady() || capabilities.fastTts,
     kokoroReady: pool.isKokoroReady(),
     mlxGpu: pool.isMlxReady(),
     fastTts: capabilities.fastTts,
     ffmpeg: capabilities.ffmpeg,
+    m4b: Boolean(capabilities.ffmpeg),
+    ocr: ocrEngine?.name ?? null,
     defaultEngine: 'kokoro',
     dtype: DTYPE,
     sampleRate: 24000,
@@ -199,13 +205,16 @@ app.post('/api/generate', async (req, res) => {
     }
     const resolvedSpeed = clampSpeed(speed, 1);
 
-    const preview = text.replace(/\s+/g, ' ').slice(0, 40);
-    console.log(`[server] generate voice=${voice} speed=${resolvedSpeed} "${preview}…"`);
-
+    const owner = pool.nextOwnerTag('reader');
+    res.once('close', () => {
+      if (!res.writableEnded) pool.cancelQueued(owner);
+    });
     const result = await pool.submit(text, voice, {
       priority: true,
+      owner,
       speed: resolvedSpeed,
     });
+    if (res.destroyed) return;
     const { pcm, sampleRate } = result;
 
     if (format === 'int16') {
@@ -225,6 +234,7 @@ app.post('/api/generate', async (req, res) => {
     res.set('X-Duration-Seconds', (pcm.length / sampleRate).toFixed(3));
     res.send(buffer);
   } catch (err) {
+    if (res.destroyed) return;
     console.error(`[server] /api/generate error:`, err);
     if (!res.headersSent) res.status(500).json({ error: err.message });
   }
@@ -252,9 +262,8 @@ app.post('/api/stream', async (req, res) => {
     res.write(header);
 
     const sentences = splitSentences(text);
-    const preview = text.replace(/\s+/g, ' ').slice(0, 40);
     console.log(
-      `[server] stream voice=${voice} speed=${resolvedSpeed} sentences=${sentences.length} "${preview}…"`,
+      `[server] stream voice=${voice} speed=${resolvedSpeed} sentences=${sentences.length}`,
     );
 
     const streamOwner = pool.nextOwnerTag('stream');
@@ -317,6 +326,7 @@ app.use('/api/jobs', jobsService.router);
 app.use('/api/library', createLibraryRouter(store));
 app.use('/api/annotations', createAnnotationsRouter(store));
 app.use('/api/ingest-url', createIngestRouter());
+app.use('/api/ocr-page', createOcrRouter(ocrEngine));
 app.use(
   '/api/podcast.xml',
   createPodcastRouter({
@@ -381,8 +391,8 @@ try {
 }
 
 pool.start();
-app.listen(PORT, () => {
-  const lanIp = getLanIp();
+app.listen(PORT, host, () => {
+  const lanIp = lanAddress();
   console.log(`[server] listening on http://localhost:${PORT}`);
   if (servingStaticDist) {
     console.log(`[server] serving built app (dist/) on http://localhost:${PORT}`);

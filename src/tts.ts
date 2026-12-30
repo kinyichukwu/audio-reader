@@ -22,6 +22,8 @@
  * audio app.
  */
 import type { KokoroTTS } from 'kokoro-js';
+import { splitLongPassage } from './narration';
+import { withKokoroLimits } from '../shared/kokoroLimits.js';
 import { encodeWav as encodeWavBlob, encodeWavFromInt16 } from './audio';
 import { apiUrl, isJsonResponse } from './api';
 
@@ -182,7 +184,7 @@ const MODEL_ID = 'onnx-community/Kokoro-82M-v1.0-ONNX';
  *   q4:    46 MB — smaller, mild prosody loss
  *   q4f16: 52 MB — compromise
  */
-const DEFAULT_DTYPE: 'fp32' | 'fp16' | 'q8' | 'q4' | 'q4f16' = 'q8';
+const DEFAULT_DTYPE = 'q8' as const;
 
 /* -------- Local server backend ------------------------------------- */
 /**
@@ -459,9 +461,9 @@ export class TTSEngine {
         this._setStatus('initializing');
 
         const { KokoroTTS: KokoroTTSClass } = await loadBrowserKokoroDeps();
-        const tts = await KokoroTTSClass.from_pretrained(MODEL_ID, {
+        const device = detectDevice();
+        const options = {
           dtype: DEFAULT_DTYPE,
-          device: detectDevice(),
           progress_callback: (p: {
             status?: string;
             loaded?: number;
@@ -482,8 +484,14 @@ export class TTSEngine {
               });
             }
           },
-        });
-        this.tts = tts;
+        };
+        // Some browsers expose navigator.gpu but have no compatible adapter.
+        const tts = await KokoroTTSClass.from_pretrained(MODEL_ID, { ...options, device })
+          .catch(error => {
+            if (device !== 'webgpu') throw error;
+            return KokoroTTSClass.from_pretrained(MODEL_ID, { ...options, device: 'wasm' });
+          });
+        this.tts = withKokoroLimits(tts);
         this._setStatus('ready');
       } catch (err) {
         console.error('[TTSEngine] loadModel failed:', err);
@@ -517,7 +525,7 @@ export class TTSEngine {
    * `stream()` — it emits chunks so we can show progress and avoid
    * holding a multi-minute Float32Array in RAM all at once.
    */
-  async generate(text: string, voiceId?: VoiceId, speed?: number): Promise<Blob> {
+  async generate(text: string, voiceId?: VoiceId, speed?: number, signal?: AbortSignal): Promise<Blob> {
     if (this.status !== 'ready') {
       throw new Error('TTS engine is not ready. Call loadModel() first.');
     }
@@ -530,6 +538,7 @@ export class TTSEngine {
       const res = await fetch(apiUrl('/api/generate'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal,
         body: JSON.stringify({ text, voice, speed: resolvedSpeed, format: 'int16' }),
       });
       if (!res.ok) throw new Error(`Server /api/generate failed: ${res.status}`);
@@ -604,7 +613,16 @@ export class TTSEngine {
       throw new Error('TTS engine is not ready. Call loadModel() first.');
     }
     type KokoroStreamVoiceKey = Parameters<KokoroTTS['stream']>[1] extends { voice?: infer V } | undefined ? V : string;
-    for await (const { text: sentence, audio } of this.tts.stream(text, {
+    // A plain string leaves kokoro-js 1.2.1 waiting for more input forever.
+    // Flush long passages explicitly, then close to emit the final sentence.
+    const { TextSplitterStream } = await import('kokoro-js');
+    const input = new TextSplitterStream();
+    for (const piece of splitLongPassage(text)) {
+      input.push(piece);
+      input.flush();
+    }
+    input.close();
+    for await (const { text: sentence, audio } of this.tts.stream(input, {
       voice: voice as KokoroStreamVoiceKey,
       speed: resolvedSpeed,
     })) {
@@ -618,6 +636,9 @@ export class TTSEngine {
     this.tts = null;
     this.status = 'idle';
     this.loadPromise = null;
+    this.onStatusCb = null;
+    this.onProgressCb = null;
+    serverHealthPromise = null;
     this.serverHealth = null;
     TTSEngine._instance = null;
   }

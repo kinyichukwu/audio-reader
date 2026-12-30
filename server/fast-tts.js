@@ -12,11 +12,13 @@
  */
 
 import { execFile, spawn } from 'node:child_process';
-import { access, open, rename, stat, unlink, writeFile } from 'node:fs/promises';
+import { access, mkdtemp, open, rename, rm, stat, unlink, writeFile } from 'node:fs/promises';
 import { constants as fsConstants } from 'node:fs';
 import { promisify } from 'node:util';
 import { join } from 'node:path';
 import os from 'node:os';
+import { pcmBlocks, runFfmpeg } from './encoder.js';
+import { boundSentences } from './text.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -78,8 +80,16 @@ export async function detectCapabilities() {
  * to the best available macOS English voice installed on this machine.
  */
 export function resolveMacVoice(kokoroVoiceId, installedVoices = []) {
-  const names = new Set(installedVoices.map((v) => v.name));
-  const pick = (candidates) => candidates.find((c) => names.has(c)) || null;
+  // Newer macOS versions list e.g. "Daniel (English (UK))". Match the
+  // preferred short name, passing the exact installed name back to say.
+  const names = new Map();
+  for (const { name, locale } of installedVoices) {
+    if (locale && !locale.startsWith('en_')) continue;
+    names.set(name, name);
+    const alias = name.replace(/ \(English(?: \([^)]+\))?\)$/i, '');
+    if (!names.has(alias)) names.set(alias, name);
+  }
+  const pick = (candidates) => names.get(candidates.find((c) => names.has(c)));
 
   const prefix = String(kokoroVoiceId || 'af_heart').slice(0, 2);
 
@@ -119,6 +129,8 @@ export function resolveMacVoice(kokoroVoiceId, installedVoices = []) {
  * - For shorter docs → scales down so all workers stay utilized.
  */
 export function packFastChunks(sentences, workerCount = 8, maxChars = 4500) {
+  maxChars = Math.max(400, Math.floor(maxChars) || 4500);
+  sentences = boundSentences(sentences, maxChars);
   if (sentences.length <= 1) return sentences;
   const totalChars = sentences.reduce((sum, s) => sum + s.length + 1, 0);
   // Target at least 2× workerCount chunks so work distributes evenly across cores.
@@ -322,209 +334,134 @@ export function int16BufferToFloat32(buf) {
   return out;
 }
 
-/** Encode a single slice of chunks into an MP3 file. */
-async function encodeSliceToMp3({
-  ffmpegPath,
-  jobDir,
-  sliceId,
-  chunks,
-  sampleRate,
-  silenceSamples,
-  silenceWavPath,
-  bitRate,
-  outPath,
-  trailingSilence,
-}) {
-  const allWav = chunks.every((c) => c.format === 'wav');
-  if (allWav) {
-    const listPath = join(jobDir, `_concat_${sliceId}.txt`);
-    const lines = [];
-    for (let i = 0; i < chunks.length; i++) {
-      lines.push(`file '${chunks[i].path.replace(/'/g, "'\\''")}'`);
-      if (silenceWavPath && (i < chunks.length - 1 || trailingSilence)) {
-        lines.push(`file '${silenceWavPath.replace(/'/g, "'\\''")}'`);
-      }
-    }
-    await writeFile(listPath, lines.join('\n') + '\n', 'utf8');
-    await execFileAsync(
-      ffmpegPath,
-      [
-        '-y',
-        '-f', 'concat',
-        '-safe', '0',
-        '-i', listPath,
-        '-ac', '1',
-        '-ar', String(sampleRate),
-        '-c:a', 'libmp3lame',
-        '-b:a', bitRate,
-        outPath,
-      ],
-      { maxBuffer: 10 * 1024 * 1024 },
-    );
-    return outPath;
+/**
+ * Stream-copy concat preserves encoder padding at internal boundaries.
+ * Read the frame count in each completed libmp3lame Info/Xing tag to locate
+ * the next slice without decoding the book or requiring ffprobe.
+ */
+async function slicePadding(path, sampleRate, originalSamples) {
+  const fh = await open(path, 'r');
+  try {
+    const header = Buffer.alloc(4096);
+    const { bytesRead } = await fh.read(header, 0, header.length, 0);
+    const at = Math.max(header.indexOf('Info'), header.indexOf('Xing'));
+    if (at < 0 || at + 12 > bytesRead || !(header.readUInt32BE(at + 4) & 1)) return 0;
+    const frames = header.readUInt32BE(at + 8);
+    const samples = frames * (sampleRate <= 24000 ? 576 : 1152) - originalSamples;
+    return samples > 0 && samples < 4096 ? samples : 0;
+  } finally {
+    await fh.close();
   }
-
-  const silenceBuf = silenceSamples > 0 ? Buffer.alloc(silenceSamples * 2) : null;
-  await new Promise((resolve, reject) => {
-    const ff = spawn(
-      ffmpegPath,
-      [
-        '-y',
-        '-f', 's16le',
-        '-ar', String(sampleRate),
-        '-ac', '1',
-        '-i', 'pipe:0',
-        '-c:a', 'libmp3lame',
-        '-b:a', bitRate,
-        outPath,
-      ],
-      { stdio: ['pipe', 'ignore', 'pipe'] },
-    );
-    let stderr = '';
-    ff.stderr?.on('data', (d) => { stderr += d.toString(); });
-    ff.on('error', reject);
-    ff.on('exit', (code) => {
-      if (code === 0) resolve();
-      else reject(new Error(`ffmpeg exited ${code}: ${stderr.slice(-400)}`));
-    });
-
-    (async () => {
-      try {
-        for (let i = 0; i < chunks.length; i++) {
-          const c = chunks[i];
-          const fh = await open(c.path, 'r');
-          try {
-            const buf = Buffer.allocUnsafe(c.dataBytes);
-            await fh.read(buf, 0, c.dataBytes, c.dataOffset || 0);
-            if (!ff.stdin.write(buf)) {
-              await new Promise((r) => ff.stdin.once('drain', r));
-            }
-          } finally {
-            await fh.close();
-          }
-          if (silenceBuf && (i < chunks.length - 1 || trailingSilence)) {
-            if (!ff.stdin.write(silenceBuf)) {
-              await new Promise((r) => ff.stdin.once('drain', r));
-            }
-          }
-        }
-        ff.stdin.end();
-      } catch (err) {
-        ff.kill('SIGTERM');
-        reject(err);
-      }
-    })();
-  });
-  return outPath;
 }
 
 /**
- * Assemble an ordered list of WAV or raw-PCM chunk files into a single MP3
- * using parallel `ffmpeg` workers (since libmp3lame is single-threaded) plus
- * instant `-c copy` concatenation. Encodes a 10-hour book in ~8–12s on M4.
+ * As each contiguous slice finishes synthesis, encode it in the background.
+ * Only one low-priority process runs per book until synthesis ends. The final
+ * pass then encodes remaining slices in parallel, including any failed early
+ * attempt. A fresh scratch directory prevents stale reuse on resume/retry.
  */
-export async function assembleMp3WithFfmpeg({
-  ffmpegPath,
-  jobDir,
-  chunks, // Array<{ path: string, format: 'wav' | 'pcm', dataOffset?: number, dataBytes: number }>
-  sampleRate = FAST_SAMPLE_RATE,
-  silenceMs = 150,
-  bitRate = '96k',
-  outMp3Path,
+export function createMp3Encoder({
+  ffmpegPath, jobDir, chunks, sampleRate = FAST_SAMPLE_RATE, silenceMs = 150,
+  bitRate = '96k', outMp3Path, onPadding, progressive = false,
 }) {
-  if (!ffmpegPath) throw new Error('ffmpeg is not installed');
-  if (!chunks.length) throw new Error('No audio chunks to assemble');
-
-  const tmpMp3Path = `${outMp3Path}.tmp.mp3`;
-  const silenceSamples = Math.max(0, Math.round((silenceMs / 1000) * sampleRate));
-  const allWav = chunks.every((c) => c.format === 'wav');
-  let silenceWavPath = null;
-  if (allWav && silenceSamples > 0 && chunks.length > 1) {
-    silenceWavPath = join(jobDir, '_silence.wav');
-    const silenceData = Buffer.alloc(silenceSamples * 2);
-    await writeFile(silenceWavPath, Buffer.concat([buildWavHeader(silenceData.length, sampleRate), silenceData]));
+  const controller = new AbortController();
+  const { signal } = controller;
+  const gap = Math.max(0, Math.round(silenceMs * sampleRate / 1000));
+  const workers = chunks.length >= 8 ? Math.min(8, Math.max(2, os.cpus().length || 4)) : 1;
+  const slices = [];
+  for (let i = 0, start = 0; i < workers; i++) {
+    // Leave a smaller tail when most of the work can overlap synthesis.
+    const fraction = (i + 1) / workers;
+    const end = Math.round(chunks.length * (progressive ? 1 - (1 - fraction) ** 1.5 : fraction));
+    if (end > start) {
+      const pending = chunks.slice(start, end).filter((chunk) => !chunk).length;
+      slices.push({ start, end, pending, file: 'part-' + i + '.mp3' });
+      start = end;
+    }
   }
 
-  const workers = chunks.length >= 8 ? Math.min(8, Math.max(2, os.cpus().length || 4), chunks.length) : 1;
-  const partPaths = [];
-  let mp3ListPath = null;
-  let renamed = false;
+  let scratch, active, finalTask;
+  const getDir = () => scratch ??= mkdtemp(join(jobDir, '_mp3-'));
+  const cleanup = async () => {
+    const dir = await scratch?.catch(() => null);
+    if (dir) await rm(dir, { recursive: true, force: true }).catch(() => {});
+  };
 
-  try {
-    if (workers === 1) {
-      await encodeSliceToMp3({
-        ffmpegPath,
-        jobDir,
-        sliceId: '0',
-        chunks,
-        sampleRate,
-        silenceSamples,
-        silenceWavPath,
-        bitRate,
-        outPath: tmpMp3Path,
-        trailingSilence: false,
-      });
-    } else {
-      // Split into `workers` contiguous slices and encode all slices in parallel.
-      const sliceSize = Math.ceil(chunks.length / workers);
-      const tasks = [];
-      for (let w = 0; w < workers; w++) {
-        const start = w * sliceSize;
-        const slice = chunks.slice(start, start + sliceSize);
-        if (!slice.length) continue;
-        const partPath = join(jobDir, `_part_${w}.mp3`);
-        partPaths.push(partPath);
-        tasks.push(
-          encodeSliceToMp3({
-            ffmpegPath,
-            jobDir,
-            sliceId: String(w),
-            chunks: slice,
-            sampleRate,
-            silenceSamples,
-            silenceWavPath,
-            bitRate,
-            outPath: partPath,
-            trailingSilence: start + slice.length < chunks.length,
-          }),
-        );
+  async function encode(slice, background) {
+    signal.throwIfAborted();
+    const dir = await getDir();
+    const file = join(dir, slice.file);
+    const audio = chunks.slice(slice.start, slice.end);
+    await runFfmpeg(ffmpegPath, [
+      '-f', 's16le', '-ar', String(sampleRate), '-ac', '1', '-i', 'pipe:0',
+      '-c:a', 'libmp3lame', '-b:a', bitRate, file,
+    ], { signal, background, pcm: pcmBlocks(audio, sampleRate, gap, slice.end < chunks.length) });
+    if (!(await stat(file)).size) throw new Error('ffmpeg produced an empty MP3 slice.');
+    if (onPadding && slice.end < chunks.length) {
+      const original = audio.reduce((n, chunk) => n + chunk.dataBytes / 2 + gap, 0);
+      slice.padding = await slicePadding(file, sampleRate, original).catch(() => 0);
+    }
+    return true;
+  }
+
+  function pump() {
+    if (!progressive || signal.aborted || finalTask || active) return;
+    const next = slices.find((s) => !s.pending && !s.task);
+    if (!next) return;
+    next.task = active = encode(next, true).catch(() => false).finally(() => {
+      active = null;
+      pump();
+    });
+  }
+  pump(); // Already complete slices on resume can start immediately.
+
+  function chunkReady(index) {
+    if (!progressive) return;
+    const slice = slices.find((s) => s.end > index);
+    if (slice && --slice.pending === 0) pump();
+  }
+
+  async function finalize() {
+    try {
+      if (!ffmpegPath || !chunks.length || !chunks.every(Boolean)) throw new Error('Missing ffmpeg or audio chunks.');
+      const results = await Promise.allSettled(slices.map(async (slice) => {
+        if (!(await slice.task)) await encode(slice, false);
+      }));
+      const failure = results.find((res) => res.status === 'rejected');
+      if (failure) throw failure.reason;
+      signal.throwIfAborted();
+      const dir = await getDir();
+      let file = join(dir, slices[0].file);
+      if (slices.length > 1) {
+        file = join(dir, 'output.mp3');
+        const list = join(dir, 'concat.txt');
+        await writeFile(list, slices.map((s) => 'file ' + s.file + '\n').join(''));
+        await runFfmpeg(ffmpegPath, ['-f', 'concat', '-i', list, '-c', 'copy', file], { signal });
+        if (!(await stat(file)).size) throw new Error('ffmpeg produced an empty MP3.');
       }
-      await Promise.all(tasks);
-
-      // Instant stream-copy concat of the encoded MP3 slices (~0.2s for 10h).
-      mp3ListPath = join(jobDir, '_mp3_concat.txt');
-      await writeFile(
-        mp3ListPath,
-        partPaths.map((p) => `file '${p.replace(/'/g, "'\\''")}'`).join('\n') + '\n',
-        'utf8',
-      );
-      await execFileAsync(
-        ffmpegPath,
-        [
-          '-y',
-          '-f', 'concat',
-          '-safe', '0',
-          '-i', mp3ListPath,
-          '-c', 'copy',
-          tmpMp3Path,
-        ],
-        { maxBuffer: 10 * 1024 * 1024 },
-      );
+      signal.throwIfAborted();
+      await rename(file, outMp3Path);
+      if (slices.length > 1) {
+        onPadding?.(slices.slice(0, -1).map((s) => ({ chunkIndex: s.end, samples: s.padding })));
+      }
+      return outMp3Path;
+    } finally {
+      await cleanup();
     }
-
-    const st = await stat(tmpMp3Path);
-    if (!st.isFile() || st.size <= 0) {
-      throw new Error('ffmpeg produced empty MP3 output');
-    }
-    await rename(tmpMp3Path, outMp3Path);
-    renamed = true;
-    return outMp3Path;
-  } finally {
-    await Promise.all([
-      ...partPaths.map((p) => unlink(p).catch(() => {})),
-      ...(mp3ListPath ? [unlink(mp3ListPath).catch(() => {})] : []),
-      ...(silenceWavPath ? [unlink(silenceWavPath).catch(() => {})] : []),
-      ...(!renamed ? [unlink(tmpMp3Path).catch(() => {})] : []),
-    ]);
   }
+
+  return {
+    chunkReady,
+    finish: () => finalTask ??= finalize(),
+    async cancel() {
+      controller.abort();
+      if (finalTask) return finalTask.catch(() => {});
+      await active;
+      await cleanup();
+    },
+  };
+}
+
+export async function assembleMp3WithFfmpeg(options) {
+  return createMp3Encoder(options).finish();
 }

@@ -4,7 +4,7 @@
  * MediaSession lock-screen controls, and listening-time tracking.
  */
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   TTSEngine,
   normalizeVoiceId,
@@ -12,11 +12,11 @@ import {
   type ProgressEvent as TtsProgressEvent,
   type TTSBackendMode,
 } from '../tts';
-import { WebAudioPlayer, type PlayHandle } from '../player';
+import { WebAudioPlayer } from '../player';
+import { queueNarration, type PlaybackPosition } from '../playbackQueue';
+import { buildPronouncer } from '../narration';
 import { VOICES, type Document, type Settings } from '../types';
 
-const PRELOAD_AHEAD_COUNT = 3;
-const AUDIO_CACHE_MAX = 32;
 const DECODED_CACHE_MAX = 12;
 
 interface UseAudioPlaybackOptions {
@@ -43,10 +43,11 @@ export function useAudioPlayback({
   const [loading, setLoading] = useState(false);
 
   const playerRef = useRef<WebAudioPlayer | null>(null);
-  const currentHandleRef = useRef<PlayHandle | null>(null);
+  const queueRef = useRef<ReturnType<typeof queueNarration> | null>(null);
+  const pausedRef = useRef<PlaybackPosition | undefined>();
+  const pronounce = useMemo(() => buildPronouncer(settings.pronunciations), [settings.pronunciations]);
+  const [playbackError, setPlaybackError] = useState<string | null>(null);
   const isPlayingRef = useRef(false);
-  const voiceRef = useRef(settings.voice);
-  const speedRef = useRef(settings.speed);
   const prevSpeedRef = useRef(settings.speed);
   const currentIndexRef = useRef(currentIndex);
   currentIndexRef.current = currentIndex;
@@ -54,8 +55,6 @@ export function useAudioPlayback({
   const activeGenerationId = useRef(0);
   const resumeAfterVoiceChangeRef = useRef(false);
 
-  const audioCacheRef = useRef<Map<string, Blob | null>>(new Map());
-  const inflightRef = useRef<Map<string, Promise<Blob | null>>>(new Map());
   const decodedCacheRef = useRef<Map<string, AudioBuffer>>(new Map());
 
   const onProgressRef = useRef(onProgress);
@@ -73,8 +72,7 @@ export function useAudioPlayback({
   }, [getPlayer]);
 
   const clearCaches = useCallback(() => {
-    audioCacheRef.current.clear();
-    inflightRef.current.clear();
+    pausedRef.current = undefined;
     decodedCacheRef.current.clear();
   }, []);
 
@@ -115,27 +113,28 @@ export function useAudioPlayback({
   }, [settings.voice, settings.ttsBackend, loadVoice]);
 
   const haltPlayback = useCallback(() => {
+    if (speedDebounceRef.current) {
+      clearTimeout(speedDebounceRef.current);
+      speedDebounceRef.current = null;
+    }
     activeGenerationId.current += 1;
     isPlayingRef.current = false;
     setIsPlaying(false);
     setLoading(false);
-    currentHandleRef.current?.stop();
-    currentHandleRef.current = null;
-    playerRef.current?.stopAll();
+    queueRef.current?.stop();
+    queueRef.current = null;
+    pausedRef.current = undefined;
+    setPlaybackError(null);
   }, []);
 
-  // Clear sentence caches on voice change.
-  useEffect(() => {
-    if (voiceRef.current !== settings.voice) {
-      voiceRef.current = settings.voice;
-      clearCaches();
-    }
-  }, [settings.voice, clearCaches]);
-
-  // Drop sentence audio caches when switching documents to keep RAM bounded.
   useEffect(() => {
     clearCaches();
-  }, [activeDocId, clearCaches]);
+  }, [activeDocId, settings.voice, pronounce, clearCaches]);
+
+  useEffect(() => () => {
+    activeGenerationId.current++;
+    queueRef.current?.stop();
+  }, []);
 
   const mediaMetaRef = useRef({
     name: activeDoc?.name,
@@ -172,152 +171,74 @@ export function useAudioPlayback({
     applyMediaSessionMetadata();
   }, [applyMediaSessionMetadata, activeDoc?.name, activeDoc?.thumbnail, settings.voice, isPlaying]);
 
-  const cacheKey = useCallback(
-    (docId: string, idx: number) =>
-      `${voiceRef.current}|${speedRef.current.toFixed(2)}|${docId}:${idx}`,
-    [],
-  );
-
-  const fetchAudioBlob = useCallback(async (text: string): Promise<Blob | null> => {
-    try {
-      return await TTSEngine.getInstance().generate(text, undefined, speedRef.current);
-    } catch (err) {
-      console.warn('[TTS] generate error:', err);
-      return null;
-    }
-  }, []);
-
-  const cacheAudioBlob = useCallback((key: string, blob: Blob) => {
-    audioCacheRef.current.set(key, blob);
-    while (audioCacheRef.current.size > AUDIO_CACHE_MAX) {
-      const oldest = audioCacheRef.current.keys().next().value;
-      if (oldest === undefined || oldest === key) break;
-      audioCacheRef.current.delete(oldest);
-    }
-  }, []);
-
-  const getDecodedBuffer = useCallback(
-    async (key: string, blob: Blob): Promise<AudioBuffer | null> => {
-      const cached = decodedCacheRef.current.get(key);
-      if (cached) {
-        decodedCacheRef.current.delete(key);
-        decodedCacheRef.current.set(key, cached);
-        return cached;
-      }
-      try {
-        const buffer = await getPlayer().decode(blob);
-        if (decodedCacheRef.current.size >= DECODED_CACHE_MAX) {
-          const firstKey = decodedCacheRef.current.keys().next().value;
-          if (firstKey) decodedCacheRef.current.delete(firstKey);
-        }
-        decodedCacheRef.current.set(key, buffer);
-        return buffer;
-      } catch (err) {
-        console.warn('[Player] decode failed:', err);
-        return null;
-      }
-    },
-    [getPlayer],
-  );
-
-  const getOrFetchAudioBlob = useCallback(
-    (key: string, text: string, genId: number): Promise<Blob | null> => {
-      const cached = audioCacheRef.current.get(key);
-      if (cached) return Promise.resolve(cached);
-
-      const inflight = inflightRef.current.get(key);
-      if (inflight) return inflight;
-
-      const promise = fetchAudioBlob(text)
-        .then((blob) => {
-          if (activeGenerationId.current === genId && blob) {
-            cacheAudioBlob(key, blob);
-          }
-          return blob;
-        })
-        .finally(() => {
-          if (inflightRef.current.get(key) === promise) {
-            inflightRef.current.delete(key);
-          }
-        });
-
-      inflightRef.current.set(key, promise);
-      return promise;
-    },
-    [fetchAudioBlob, cacheAudioBlob],
-  );
-
-  const preloadSentences = useCallback(
-    (docId: string, startIndex: number, chunks: string[]) => {
-      const prefetchGenId = activeGenerationId.current;
-      for (let i = startIndex; i <= startIndex + PRELOAD_AHEAD_COUNT && i < chunks.length; i++) {
-        const k = cacheKey(docId, i);
-        if (audioCacheRef.current.get(k) || inflightRef.current.has(k)) continue;
-        const isImmediateNext = i === startIndex;
-        void getOrFetchAudioBlob(k, chunks[i], prefetchGenId).then((blob) => {
-          if (isImmediateNext && blob && activeGenerationId.current === prefetchGenId) {
-            // Eagerly decode sentence N+1 while sentence N plays for 0ms gap.
-            void getDecodedBuffer(k, blob);
-          }
-        });
-      }
-    },
-    [cacheKey, getOrFetchAudioBlob, getDecodedBuffer],
-  );
-
-  const playSentence = useCallback(
-    async (docId: string, chunks: string[], index: number, genId: number) => {
-      if (index >= chunks.length) {
-        haltPlayback();
-        return;
-      }
-      setCurrentIndex(index);
-      setLoading(true);
-
-      const key = cacheKey(docId, index);
-      const blob = await getOrFetchAudioBlob(key, chunks[index], genId);
-      if (genId !== activeGenerationId.current) return;
-      if (!blob) {
-        haltPlayback();
-        return;
-      }
-
-      const buffer = await getDecodedBuffer(key, blob);
-      if (genId !== activeGenerationId.current) return;
-      if (!buffer) {
-        haltPlayback();
-        return;
-      }
-
-      currentHandleRef.current?.stop();
-
-      const handle = await getPlayer().play(buffer, () => {
-        if (genId === activeGenerationId.current && isPlayingRef.current) {
-          onListenedSecondsRef.current?.(buffer.duration);
-          void playSentence(docId, chunks, index + 1, genId);
-        }
-      });
-      currentHandleRef.current = handle;
-      setLoading(false);
-      preloadSentences(docId, index + 1, chunks);
-      onProgressRef.current(docId, index);
-    },
-    [cacheKey, haltPlayback, getOrFetchAudioBlob, getDecodedBuffer, getPlayer, preloadSentences],
-  );
-
   const playDocumentFromIndex = useCallback(
-    (docId: string, chunks: string[], index: number) => {
-      getPlayer().unlock();
+    (docId: string, chunks: string[], index: number, resume?: PlaybackPosition) => {
+      const player = getPlayer();
+      player.unlock();
       haltPlayback();
-      const genId = (activeGenerationId.current += 1);
+      if (index < 0 || index >= chunks.length) return;
+      const genId = activeGenerationId.current;
       isPlayingRef.current = true;
       setIsPlaying(true);
-      ensureVoiceReady().then(() => {
+      setLoading(true);
+      setCurrentIndex(index);
+      void ensureVoiceReady().then(() => {
         if (activeGenerationId.current !== genId) return;
-        void playSentence(docId, chunks, index, genId);
+        const engine = TTSEngine.getInstance();
+        if (engine.getStatus() !== 'ready') {
+          haltPlayback();
+          return;
+        }
+        const inflight = new Map<string, Promise<AudioBuffer>>();
+        let highlighted = -1;
+        queueRef.current = queueNarration({
+          player, chunks, pronounce,
+          start: resume ?? { index, part: 0, offset: 0 },
+          parallel: engine.isServerBacked(),
+          load: async (text, signal) => {
+            const key = JSON.stringify([settings.voice, settings.speed, text]);
+            const cache = decodedCacheRef.current;
+            const cached = cache.get(key);
+            if (cached) {
+              cache.delete(key);
+              cache.set(key, cached);
+              return cached;
+            }
+            const loading = inflight.get(key);
+            if (loading) return loading;
+            const request = engine.generate(text, settings.voice, settings.speed, signal)
+              .then(blob => player.decode(blob))
+              .then(buffer => {
+                if (!signal.aborted) {
+                  if (cache.size >= DECODED_CACHE_MAX) cache.delete(cache.keys().next().value!);
+                  cache.set(key, buffer);
+                }
+                return buffer;
+              })
+              .finally(() => inflight.delete(key));
+            inflight.set(key, request);
+            return request;
+          },
+          onStart: i => {
+            setLoading(false);
+            if (highlighted === i) return;
+            highlighted = i;
+            setCurrentIndex(i);
+            onProgressRef.current(docId, i);
+          },
+          onWaiting: () => setLoading(true),
+          onListened: seconds => onListenedSecondsRef.current?.(seconds),
+          onError: (error, position) => {
+            haltPlayback();
+            pausedRef.current = position;
+            setCurrentIndex(position.index);
+            setPlaybackError(error instanceof Error ? error.message : 'Could not play this sentence.');
+          },
+          onEnd: haltPlayback,
+        });
       });
     },
-    [getPlayer, haltPlayback, ensureVoiceReady, playSentence],
+    [getPlayer, haltPlayback, ensureVoiceReady, pronounce, settings.speed, settings.voice],
   );
 
   const playFromIndex = useCallback(
@@ -335,7 +256,7 @@ export function useAudioPlayback({
   useEffect(() => {
     if (prevSpeedRef.current === settings.speed) return;
     prevSpeedRef.current = settings.speed;
-    speedRef.current = settings.speed;
+    pausedRef.current = undefined;
     if (speedDebounceRef.current) clearTimeout(speedDebounceRef.current);
     speedDebounceRef.current = setTimeout(() => {
       speedDebounceRef.current = null;
@@ -355,22 +276,32 @@ export function useAudioPlayback({
   const togglePlayPause = useCallback(() => {
     if (!activeDoc) return;
     getPlayer().unlock();
-    if (isPlayingRef.current) haltPlayback();
-    else playFromIndex(currentIndex);
-  }, [activeDoc, getPlayer, haltPlayback, playFromIndex, currentIndex]);
+    if (isPlayingRef.current) {
+      const position = queueRef.current?.stop();
+      queueRef.current = null;
+      haltPlayback();
+      pausedRef.current = position;
+      if (position) setCurrentIndex(position.index);
+    } else {
+      const paused = pausedRef.current;
+      playDocumentFromIndex(activeDoc.id, activeDoc.textChunks, currentIndex,
+        paused?.index === currentIndex ? paused : undefined);
+    }
+  }, [activeDoc, getPlayer, haltPlayback, playDocumentFromIndex, currentIndex]);
 
   const stepBy = useCallback(
     (delta: number) => {
       if (!activeDoc) return;
       const next = Math.max(0, Math.min(activeDoc.totalSentences - 1, currentIndex + delta));
       if (isPlayingRef.current) playFromIndex(next);
-      else setCurrentIndex(next);
+      else { pausedRef.current = undefined; setCurrentIndex(next); }
     },
     [activeDoc, currentIndex, playFromIndex],
   );
 
   const seekTo = useCallback(
     (index: number) => {
+      pausedRef.current = undefined;
       setCurrentIndex(index);
       if (isPlayingRef.current) playFromIndex(index);
     },
@@ -401,8 +332,8 @@ export function useAudioPlayback({
         ms.setActionHandler(action, handler);
       } catch { /* unsupported action */ }
     };
-    safeSet('play', () => togglePlayPauseRef.current());
-    safeSet('pause', () => togglePlayPauseRef.current());
+    safeSet('play', () => { if (!isPlayingRef.current) togglePlayPauseRef.current(); });
+    safeSet('pause', () => { if (isPlayingRef.current) togglePlayPauseRef.current(); });
     safeSet('previoustrack', () => stepByRef.current(-1));
     safeSet('nexttrack', () => stepByRef.current(1));
     safeSet('seekbackward', () => stepByRef.current(-1));
@@ -439,6 +370,7 @@ export function useAudioPlayback({
     modelStatus,
     modelProgress,
     modelError,
+    playbackError,
     currentIndex,
     setCurrentIndex,
     isPlaying,

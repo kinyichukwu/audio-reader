@@ -127,12 +127,7 @@ export const SummaryPanel: React.FC<{
         <div className="flex-1 overflow-y-auto p-5">
           {state.kind === 'loading' && (
             <div className="flex items-center gap-3 py-12 justify-center text-on-surface-variant">
-              <span
-                className="material-symbols-outlined text-[20px]"
-                style={{ animation: 'spin 1.4s linear infinite' }}
-              >
-                progress_activity
-              </span>
+              <Icon name="progress_activity" className="text-[20px] animate-spin [animation-duration:1.4s]" />
               <span className="text-sm font-label">Extracting key passages…</span>
             </div>
           )}
@@ -191,10 +186,6 @@ export const SummaryPanel: React.FC<{
         @keyframes slideInRight {
           from { transform: translateX(100%); }
           to   { transform: translateX(0); }
-        }
-        @keyframes spin {
-          from { transform: rotate(0deg); }
-          to   { transform: rotate(360deg); }
         }
       `}</style>
     </>

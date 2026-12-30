@@ -17,7 +17,7 @@ import { access } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { FAST_SAMPLE_RATE, int16BufferToFloat32 } from './fast-tts.js';
-import { SERVER_DIR } from './config.js';
+import { MLX_BATCH_SIZE, MLX_INFLIGHT, SERVER_DIR } from './config.js';
 import { clampSpeed } from './text.js';
 
 const MAX_MLX_RESPAWNS = 3;
@@ -27,7 +27,7 @@ export function createWorkerPool({
   dtype,
   ortThreads,
   disableMlx = false,
-  mlxInflight = 2,
+  mlxInflight = MLX_INFLIGHT,
 }) {
   const maxMlxInflight = Math.max(1, Number(mlxInflight) || 2);
   const workers = [];
@@ -95,7 +95,7 @@ export function createWorkerPool({
 
     const child = spawn(pyBin, [scriptPath], {
       stdio: ['pipe', 'pipe', 'inherit'],
-      env: { ...process.env },
+      env: { ...process.env, MLX_BATCH_SIZE: String(Math.min(MLX_BATCH_SIZE, maxMlxInflight)) },
     });
     const state = { child, ready: false, pending: new Map() };
     mlxWorker = state;
@@ -112,7 +112,7 @@ export function createWorkerPool({
         state.ready = true;
         mlxRespawnAttempts = 0;
         console.log(
-          `[server] MLX Metal GPU Kokoro worker ${msg.pid} ready (inflight=${maxMlxInflight})`,
+          `[server] MLX Metal GPU Kokoro worker ${msg.pid} ready (inflight=${maxMlxInflight}, batch=${msg.batchSize || 'off'})`,
         );
         drainQueue();
         return;

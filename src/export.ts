@@ -11,15 +11,11 @@
  * Design notes:
  *   • We stream chunks via `TTSEngine.stream()` so progress updates
  *     feel alive even on a 50-page PDF, and we can cancel cleanly.
- *   • PCM chunks are collected in a simple array — peak memory is
- *     roughly (total audio seconds × 24 000 × 4 bytes). An hour of
- *     audio is ~350 MB of Float32 while synthesizing; desktop-fine,
- *     not something we'd attempt on a phone browser.
- *   • WAV is chosen over MP3 for zero extra dependencies and universal
- *     native-player support. Swap in lamejs if file size matters.
+ *   • Encode each completed passage immediately. Blob parts can live
+ *     outside the JS heap while the browser synthesizes the next passage.
  */
 import { TTSEngine, normalizeVoiceId, KOKORO_SAMPLE_RATE, type VoiceId } from './tts';
-import { encodeWavFromChunks, downloadBlob, filenameFromPdfName } from './audio';
+import { WavWriter, downloadBlob, filenameFromPdfName } from './audio';
 import type { ExportProgress } from './types';
 
 export type { ExportProgress };
@@ -94,7 +90,7 @@ export async function exportDocumentAudio(opts: ExportOptions): Promise<ExportRe
   const total = Math.max(1, textChunks.length);
 
   const resolvedVoice = normalizeVoiceId(voiceId ?? engine.getCurrentVoiceId());
-  const pcmChunks: Float32Array[] = [];
+  const writer = new WavWriter(KOKORO_SAMPLE_RATE, sentenceGapMs);
   let audioSamples = 0;
   let done = 0;
   let cancelled = false;
@@ -109,7 +105,7 @@ export async function exportDocumentAudio(opts: ExportOptions): Promise<ExportRe
       isCancelled,
       speed,
     )) {
-      pcmChunks.push(pcm);
+      writer.append(pcm);
       audioSamples += pcm.length;
       done += 1;
 
@@ -137,9 +133,11 @@ export async function exportDocumentAudio(opts: ExportOptions): Promise<ExportRe
     // already have synthesized audio, salvage it as a partial result
     // instead of throwing away everything that succeeded. With nothing
     // collected there is nothing to salvage — propagate the error.
-    if (pcmChunks.length === 0) throw err;
+    if (done === 0) throw err;
     streamError = err instanceof Error ? err.message : String(err);
   }
+
+  if (isCancelled?.()) cancelled = true;
 
   // Final flush to 100% if we completed naturally (sentence count vs.
   // chunk count may differ — Kokoro may re-split mid-paragraph).
@@ -152,11 +150,11 @@ export async function exportDocumentAudio(opts: ExportOptions): Promise<ExportRe
     });
   }
 
-  if (pcmChunks.length === 0) {
+  if (done === 0) {
     throw new Error('No audio was generated.');
   }
 
-  const blob = await encodeWavFromChunks(pcmChunks, KOKORO_SAMPLE_RATE, sentenceGapMs);
+  const blob = writer.finish();
   const filename = filenameFromPdfName(pdfName, '.wav');
   const durationSeconds = (blob.size - 44) / 2 / KOKORO_SAMPLE_RATE;
 

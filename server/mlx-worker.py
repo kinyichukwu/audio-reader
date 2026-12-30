@@ -13,7 +13,8 @@ main thread):
   Stage 1 (Producer thread, pure CPU): reads JSONL stdin, splits segments,
           runs g2p + en_tokenize → pushes phoneme chunks to `phonemized_q`.
   Stage 2 (Main thread, Metal GPU): loads cached voice pack, runs Kokoro
-          forward pass, converts to float32 numpy → pushes to `write_q`.
+          length-bucketed forward passes, converts to float32 numpy → pushes
+          to `write_q`. Live requests skip queued batches.
           Flushes Metal cache periodically (or when idle), never per chunk.
   Stage 3 (Writer thread, pure CPU + I/O): converts float32→int16, writes
           atomically to disk (or base64-encodes for interactive replies),
@@ -29,6 +30,7 @@ Protocol (JSON lines over stdin/stdout):
 
 import base64
 import json
+from importlib.metadata import version
 import os
 import queue
 import re
@@ -52,11 +54,6 @@ MODEL_ID = os.environ.get("MLX_KOKORO_MODEL", "mlx-community/Kokoro-82M-bf16")
 SAMPLE_RATE = 24000
 CLEAR_CACHE_EVERY = max(1, int(os.environ.get("MLX_CLEAR_CACHE_EVERY", "32")))
 SPLIT_RE = re.compile(r"\n+")
-
-
-def emit(obj: dict) -> None:
-    sys.stdout.write(json.dumps(obj) + "\n")
-    sys.stdout.flush()
 
 
 def lang_for_voice(voice: str) -> str:
@@ -86,8 +83,58 @@ def phonemize_text(pipeline, text: str) -> list:
         for _, ps, _ in pipeline.en_tokenize(tokens):
             if not ps:
                 continue
-            phoneme_chunks.append(ps[:510] if len(ps) > 510 else ps)
+            phoneme_chunks.extend(ps[i:i + 510] for i in range(0, len(ps), 510))
     return phoneme_chunks
+
+
+def load_acceleration():
+    """Only enable the adapter for the model and layer layout verified locally."""
+    try:
+        size = min(4, max(0, int(os.environ.get("MLX_BATCH_SIZE", "2"))))
+        if size and MODEL_ID == "mlx-community/Kokoro-82M-bf16":
+            if version("mlx-audio") == "0.6.12":
+                from mlx_batch import synthesize
+                return size, synthesize
+            print("[mlx-worker] Using stock inference for this mlx-audio version", file=sys.stderr)
+    except Exception as exc:
+        print(f"[mlx-worker] Using stock inference: {exc}", file=sys.stderr)
+    return 0, None
+
+
+def speed_of(req):
+    try:
+        return max(0.5, min(2.5, float(req.get("speed", 1.0))))
+    except (TypeError, ValueError):
+        return 1.0
+
+
+def take_batch(ready, limit):
+    """Never wait to fill a batch or put a live reply behind queued book work."""
+    for i, (req, _, _) in enumerate(ready):
+        if not req.get("outPath"):
+            return [ready.pop(i)]
+
+    first = ready.pop(0)
+    batch = [first]
+    req, parts, _ = first
+    if limit <= 1 or not parts or len(parts) != 1:
+        return batch
+
+    # Pack similar phoneme counts and approximate frame lengths. Always
+    # include the oldest bulk item so an unusual length can't be starved.
+    length = len(parts[0])
+    for item in ready.copy():
+        other, chunks, _ = item
+        if not chunks or len(chunks) != 1:
+            continue
+        ratio = len(chunks[0]) / length
+        frame_ratio = ratio * speed_of(req) / speed_of(other)
+        if 0.75 <= ratio <= 4 / 3 and 0.75 <= frame_ratio <= 4 / 3:
+            ready.remove(item)
+            batch.append(item)
+            if len(batch) == limit:
+                break
+    return batch
 
 
 def main() -> None:
@@ -107,6 +154,13 @@ def main() -> None:
             ps = warm_ps[0]
             ref_s = warm_pack[min(len(ps) - 1, warm_pack.shape[0] - 1)]
             _ = model(ps, ref_s, 1.0, return_output=False)
+        batch_size, accelerate = load_acceleration()
+        if accelerate and warm_ps:
+            try:
+                accelerate(model, [(ps, ref_s, 1.0)])
+            except Exception as exc:
+                print(f"[mlx-worker] Acceleration unavailable: {exc}", file=sys.stderr)
+                batch_size, accelerate = 0, None
         mx.clear_cache()
     except Exception as e:
         sys.stdout = real_stdout
@@ -122,7 +176,7 @@ def main() -> None:
             real_stdout.write(line)
             real_stdout.flush()
 
-    phonemized_q: queue.Queue = queue.Queue(maxsize=4)
+    phonemized_q: queue.Queue = queue.Queue(maxsize=16)
     write_q: queue.Queue = queue.Queue(maxsize=4)
 
     def producer_loop() -> None:
@@ -199,55 +253,76 @@ def main() -> None:
     producer.start()
     writer.start()
 
-    emit_safe({"type": "ready", "pid": os.getpid()})
+    emit_safe({"type": "ready", "pid": os.getpid(), "batchSize": batch_size})
 
-    # Stage 2 (Main thread): exclusively owns all MLX / Metal GPU execution.
+    # Stage 2 owns all MLX execution. Keep a bounded lookahead from the
+    # producer, including on EOF so the last incomplete batch is delivered.
+    ready = []
+    eof = False
     chunks_since_clear = 0
-    while True:
-        item = phonemized_q.get()
-        if item is None:
+    while ready or not eof:
+        while not eof and len(ready) < 16:
+            try:
+                item = phonemized_q.get(block=not ready)
+            except queue.Empty:
+                break
+            if item is None:
+                eof = True
+            else:
+                ready.append(item)
+        if not ready:
             break
-        req, ps_chunks, err = item
-        if err is not None:
-            write_q.put((req, None, err))
-            continue
 
-        voice = req.get("voice") or "af_heart"
-        lang = lang_for_voice(voice)
-        try:
-            speed = max(0.5, min(2.5, float(req.get("speed", 1.0))))
-        except (TypeError, ValueError):
-            speed = 1.0
-
-        try:
-            if not ps_chunks:
-                write_q.put((req, [], None))
+        batch = take_batch(ready, batch_size)
+        prepared = []
+        for req, chunks, err in batch:
+            if err is not None or not chunks:
+                write_q.put((req, [], err))
                 continue
+            try:
+                voice = req.get("voice") or "af_heart"
+                pack = pipelines[lang_for_voice(voice)].load_voice(voice)
+                entries = [
+                    (ps, pack[min(len(ps), pack.shape[0]) - 1], speed_of(req))
+                    for ps in chunks
+                ]
+                prepared.append((req, entries))
+            except Exception as exc:
+                write_q.put((req, None, str(exc)))
 
-            pipeline = pipelines[lang]
-            # Voice embeddings stay cached in pipeline.voices (never wiped).
-            pack = pipeline.load_voice(voice)
-            max_pack_idx = pack.shape[0] - 1
-            parts = []
-            for ps in ps_chunks:
-                ref_s = pack[min(max(0, len(ps) - 1), max_pack_idx)]
-                audio = model(ps, ref_s, speed, return_output=False)
-                # model() calls mx.eval internally; materialize to numpy before
-                # handing off to the CPU writer thread.
-                arr = np.asarray(audio, dtype=np.float32).reshape(-1)
-                if arr.size > 0:
-                    parts.append(arr)
-                chunks_since_clear += 1
-
-            write_q.put((req, parts, None))
-
-            if chunks_since_clear >= CLEAR_CACHE_EVERY or (
-                phonemized_q.empty() and chunks_since_clear >= 8
-            ):
+        # The scheduler keeps multipart inputs separate. Process those in
+        # order, retaining the original one-response-per-request protocol.
+        if accelerate and prepared and len(prepared[0][1]) == 1:
+            try:
+                rows = [entries[0] for _, entries in prepared]
+                audios, _ = accelerate(model, rows)
+                for (req, _), audio in zip(prepared, audios, strict=True):
+                    write_q.put((req, [audio], None))
+                chunks_since_clear += len(rows)
+                prepared = []
+            except Exception as exc:
+                # A failed batch hasn't written any audio. Retry each request
+                # independently with the untouched model for this process.
+                print(f"[mlx-worker] Falling back to stock inference: {exc}", file=sys.stderr)
+                batch_size, accelerate = 0, None
                 mx.clear_cache()
-                chunks_since_clear = 0
-        except Exception as e:
-            write_q.put((req, None, str(e)))
+
+        for req, entries in prepared:
+            try:
+                parts = []
+                for ps, ref_s, speed in entries:
+                    audio = model(ps, ref_s, speed, return_output=False)
+                    parts.append(np.asarray(audio, dtype=np.float32).reshape(-1))
+                    chunks_since_clear += 1
+                write_q.put((req, parts, None))
+            except Exception as exc:
+                write_q.put((req, None, str(exc)))
+
+        if chunks_since_clear >= CLEAR_CACHE_EVERY or (
+            not ready and phonemized_q.empty() and chunks_since_clear >= 8
+        ):
+            mx.clear_cache()
+            chunks_since_clear = 0
 
     write_q.put(None)
     writer.join()

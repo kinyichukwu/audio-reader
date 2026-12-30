@@ -106,11 +106,14 @@ export function encodeWav(samples: Float32Array, sampleRate: number): Blob {
  * fast path on `/api/generate` (50% less Wi-Fi traffic on mobile).
  */
 export function encodeWavFromInt16(int16Bytes: Uint8Array, sampleRate: number): Blob {
+  return new Blob([wavHeader(int16Bytes.byteLength, sampleRate), int16Bytes as BlobPart], { type: 'audio/wav' });
+}
+
+function wavHeader(dataBytes: number, sampleRate: number): ArrayBuffer {
   const numChannels = 1;
   const bitsPerSample = 16;
   const blockAlign = (numChannels * bitsPerSample) / 8;
   const byteRate = sampleRate * blockAlign;
-  const dataBytes = int16Bytes.byteLength;
   const header = new ArrayBuffer(44);
   const view = new DataView(header);
 
@@ -135,8 +138,34 @@ export function encodeWavFromInt16(int16Bytes: Uint8Array, sampleRate: number): 
   writeStr('data');
   u32(dataBytes);
 
-  return new Blob([header, int16Bytes as BlobPart], { type: 'audio/wav' });
+  return header;
 }
+
+/** Keep completed audio as immutable PCM16 blobs instead of retaining all
+ * Float32 model output and making another full-size copy at the end. */
+export class WavWriter {
+  private readonly parts: Blob[] = [];
+  private readonly gap: Blob;
+  private bytes = 0;
+
+  constructor(private readonly sampleRate: number, silenceMs: number) {
+    this.gap = new Blob([new Int16Array(Math.max(0, Math.round(sampleRate * silenceMs / 1000)))]);
+  }
+
+  append(samples: Float32Array) {
+    const gapBytes = this.bytes ? this.gap.size : 0;
+    const size = this.bytes + gapBytes + samples.length * 2;
+    if (size > 0xffffffff - 36) throw new Error('WAV size limit reached. Export by chapter.');
+    if (gapBytes) this.parts.push(this.gap);
+    this.parts.push(encodeWav(samples, this.sampleRate).slice(44));
+    this.bytes = size;
+  }
+
+  finish(): Blob {
+    return new Blob([wavHeader(this.bytes, this.sampleRate), ...this.parts], { type: 'audio/wav' });
+  }
+}
+
 
 /**
  * Inline Web Worker source — converts a Float32Array to Int16Array.

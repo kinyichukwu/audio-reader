@@ -31,7 +31,7 @@ export const DashboardView: React.FC<{
   activeVoice: VoiceOption;
   onUpload: () => void;
   onBrowseLibrary: () => void;
-  onOpenDoc: (id: string) => void;
+  onOpenDoc: (id: string, autoPlay?: boolean) => void;
   onTogglePlay: () => void;
   isPlaying: boolean;
   activeDocId: string | null;
@@ -177,9 +177,10 @@ export const DashboardView: React.FC<{
                     <button
                       onClick={(e) => {
                         e.stopPropagation();
-                        onOpenDoc(doc.id);
                         if (doc.id === activeDocId) onTogglePlay();
+                        else onOpenDoc(doc.id, true);
                       }}
+                      aria-label={`${doc.id === activeDocId && isPlaying ? 'Pause' : 'Play'} ${doc.name}`}
                       className="w-11 h-11 rounded-full bg-secondary text-on-secondary flex items-center justify-center hover:scale-[.97] transition-transform shrink-0"
                     >
                       <Icon

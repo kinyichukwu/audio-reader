@@ -12,10 +12,12 @@ import {
   computeJobEtaSeconds,
   createJob as createTtsJob,
   downloadJob as downloadTtsJob,
+  getM4bProgress,
   listJobs,
   resumeAll as resumeAllJobs,
   subscribe as subscribeJobs,
   totalStoredBytes,
+  type AudioFormat,
   type JobRecord,
   type JobStatus,
 } from './jobs';
@@ -43,6 +45,7 @@ import { extractPdfDocument } from './pdf';
 import { extractEpubDocument } from './epub';
 import { createDocumentFromText, ingestArticleUrl } from './ingest';
 import { findActiveChapter } from './readerUtils';
+import { prepareNarration } from './narration';
 import {
   VOICES,
   estimateMinutes,
@@ -133,6 +136,9 @@ export default function App() {
   });
 
   const [uploadBusy, setUploadBusy] = useState(false);
+  const importController = useRef<AbortController | null>(null);
+  const [importStatus, setImportStatus] = useState('');
+  const [notice, setNotice] = useState('');
   const [dropActive, setDropActive] = useState(false);
   const [showSummaryPanel, setShowSummaryPanel] = useState(false);
   const [pasteModalOpen, setPasteModalOpen] = useState(false);
@@ -161,6 +167,10 @@ export default function App() {
 
   // Backend capabilities + QR code LAN URL
   const { serverCaps, lanUrl } = useServerCapabilities();
+  const canExportOnServer = serverCaps.available && settings.ttsBackend === 'auto';
+  const formats: AudioFormat[] = canExportOnServer && serverCaps.ffmpeg ? ['mp3', 'wav'] : ['wav'];
+  if (canExportOnServer && serverCaps.m4b) formats.splice(1, 0, 'm4b');
+  const selectedFormat = formats.includes(settings.preferredFormat) ? settings.preferredFormat : formats[0];
 
   // Jobs store state + browser-only fallback export progress
   const [jobs, setJobs] = useState<JobRecord[]>(() => listJobs());
@@ -287,7 +297,7 @@ export default function App() {
         setJobs(currentJobs);
         let changed = false;
         for (const j of currentJobs) {
-          if (j.status === 'done' && !downloadedRef.current.has(j.id)) {
+          if (j.status === 'done' && !j.failedCount && !downloadedRef.current.has(j.id)) {
             downloadedRef.current.add(j.id);
             changed = true;
           }
@@ -353,6 +363,10 @@ export default function App() {
       for (const j of jobs) {
         const prevStatus = prevJobStatusesRef.current.get(j.id);
         if (prevStatus === 'running' && j.status === 'done') {
+          if (j.failedCount > 0) {
+            setNotice('Some sections failed to render. Use Audio Jobs to retry them.');
+            continue;
+          }
           setCompletionToast({
             id: j.id,
             title: j.title || j.pdfName,
@@ -365,13 +379,14 @@ export default function App() {
     }
 
     for (const j of jobs) {
-      if (j.status === 'done' && !downloadedRef.current.has(j.id)) {
+      if (j.status === 'done' && !j.failedCount && !downloadedRef.current.has(j.id)) {
         downloadedRef.current.add(j.id);
         try {
           localStorage.setItem('aa-downloaded-jobs', JSON.stringify([...downloadedRef.current]));
         } catch {}
-        downloadTtsJob(j.id, settings.preferredFormat).catch((err) => {
-          console.warn('[jobs] downloadJob failed', err);
+        const format = j.downloadFormat ?? settings.preferredFormat;
+        downloadTtsJob(j.id, format).catch((err) => {
+          setNotice(`${format.toUpperCase()} download failed. ${err.message}`);
         });
       }
     }
@@ -388,7 +403,8 @@ export default function App() {
         nextPatch.ttsBackend !== undefined && nextPatch.ttsBackend !== settings.ttsBackend;
       const wasPlaying = playback.isPlayingRef.current;
 
-      if ((voiceChanged || backendChanged) && wasPlaying) playback.haltPlayback();
+      const narrationChanged = voiceChanged || nextPatch.pronunciations !== undefined;
+      if ((narrationChanged || backendChanged) && wasPlaying) playback.haltPlayback();
       setSettings((s) => ({ ...s, ...nextPatch }));
 
       if (backendChanged) {
@@ -398,12 +414,18 @@ export default function App() {
         playback.clearCaches();
         playback.resetModelState();
       }
-      if (voiceChanged && wasPlaying) {
+      if (narrationChanged && wasPlaying) {
         playback.armResumeAfterVoiceChange();
       }
     },
     [settings.voice, settings.ttsBackend, playback],
   );
+
+  const formatOptions = {
+    formats,
+    selected: selectedFormat,
+    onSelect: (preferredFormat: AudioFormat) => updateSettings({ preferredFormat }),
+  };
 
   const handleDeleteModel = async () => {
     playback.haltPlayback();
@@ -426,28 +448,38 @@ export default function App() {
       setView('reader');
 
       if (autoPlay && doc.textChunks.length > 0) {
-        setTimeout(() => {
-          playback.playDocumentFromIndex(doc.id, doc.textChunks, 0);
-        }, 60);
+        playback.playDocumentFromIndex(doc.id, doc.textChunks, 0);
       }
     },
     [playback],
   );
 
   const processFile = async (file: File) => {
+    if (importController.current) return;
+    const controller = new AbortController();
+    importController.current = controller;
     playback.haltPlayback();
     setUploadBusy(true);
+    setNotice('');
+    setImportStatus(`Opening ${file.name}…`);
     try {
       const doc = isEpubFile(file)
         ? await extractEpubDocument(file)
-        : await extractPdfDocument(file);
-      openNewDocument(doc, true);
+        : await extractPdfDocument(file, {
+            onProgress: setImportStatus,
+            onWarning: setNotice,
+            signal: controller.signal,
+          });
+      if (!controller.signal.aborted) openNewDocument(doc, true);
     } catch (e) {
+      if (controller.signal.aborted) return;
       console.error('File processing error', e);
       alert(
         e instanceof Error ? `Failed to process file: ${e.message}` : 'Failed to process file.',
       );
     } finally {
+      importController.current = null;
+      setImportStatus('');
       setUploadBusy(false);
     }
   };
@@ -483,13 +515,16 @@ export default function App() {
     openNewDocument(doc, false);
   };
 
-  const openDoc = (docId: string) => {
+  const openDoc = (docId: string, autoPlay = false) => {
     const doc = documents.find((d) => d.id === docId);
     if (!doc) return;
-    playback.haltPlayback();
-    setActiveDocId(docId);
-    playback.setCurrentIndex(doc.lastReadIndex);
+    if (doc.id !== activeDocId) {
+      playback.haltPlayback();
+      setActiveDocId(docId);
+      playback.setCurrentIndex(doc.lastReadIndex);
+    }
     setView('reader');
+    if (autoPlay) playback.playDocumentFromIndex(doc.id, doc.textChunks, doc.lastReadIndex);
   };
 
   const handleDeleteDoc = async (id: string) => {
@@ -651,24 +686,22 @@ export default function App() {
     chunks: string[],
     exportTitle: string,
     exportFileName: string,
+    chapters?: ChapterInfo[],
   ) => {
-    if (chunks.length === 0) return;
+    if (chunks.length === 0 || browserExporting) return;
     playback.haltPlayback();
     requestNotificationPermissionNonBlocking();
     exportCancelRef.current = false;
 
-    const engine = TTSEngine.getInstance();
-    if (engine.getStatus() === 'idle') {
+    const narration = prepareNarration(chunks, settings.pronunciations, chapters);
+    if (canExportOnServer) {
       try {
-        await engine.loadModel(settings.voice);
-      } catch {}
-    }
-
-    if (engine.isServerBacked()) {
-      try {
-        const text = chunks.join(' ').replace(/\s+/g, ' ').trim();
+        const cover = activeDoc?.thumbnail;
         const job = await createTtsJob({
-          text,
+          text: narration.text,
+          chapters: narration.chapters.length ? narration.chapters : undefined,
+          cover: cover && /^data:image\/(jpeg|png);base64,/.test(cover) && cover.length < 1398100 ? cover : undefined,
+          downloadFormat: selectedFormat,
           voice: settings.voice,
           title: exportTitle,
           pdfName: exportFileName,
@@ -699,7 +732,7 @@ export default function App() {
       await playback.ensureVoiceReady();
       if (exportCancelRef.current) return;
       const result = await exportDocumentAudio({
-        textChunks: chunks,
+        textChunks: narration.sentences,
         pdfName: exportFileName,
         voiceId: settings.voice,
         speed: settings.speed,
@@ -733,7 +766,7 @@ export default function App() {
 
   const handleGenerateAudio = async () => {
     if (!activeDoc) return;
-    await runAudioExport(activeDoc.textChunks, activeDoc.name, activeDoc.name);
+    await runAudioExport(activeDoc.textChunks, activeDoc.name, activeDoc.name, activeDoc.chapters);
   };
 
   const handleExportChapter = async (chapter: ChapterInfo) => {
@@ -742,7 +775,7 @@ export default function App() {
     if (chapterChunks.length === 0) return;
     const docTitleStem = activeDoc.name.replace(/\.(pdf|epub)$/i, '');
     const chapterTitle = `${docTitleStem} - ${chapter.title}`;
-    await runAudioExport(chapterChunks, chapterTitle, `${chapterTitle}.pdf`);
+    await runAudioExport(chapterChunks, chapterTitle, `${chapterTitle}.pdf`, [{ ...chapter, startIndex: 0 }]);
   };
 
   const handleCancelExport = () => {
@@ -794,6 +827,7 @@ export default function App() {
   const serverExporting = primaryJob
     ? primaryJob.status === 'running' || primaryJob.status === 'paused'
     : false;
+  const encodingProgress = completionToast && getM4bProgress(completionToast.id);
   const exporting = serverExporting || browserExporting;
   const exportProgress: ExportProgress | null = serverExporting && primaryJob
     ? {
@@ -852,6 +886,19 @@ export default function App() {
           error={playback.modelError}
           onRetry={() => void playback.loadVoice(settings.voice)}
         />
+
+        {(importStatus || notice || playback.playbackError) && (
+          <div role="status" className="mx-4 md:mx-8 my-2 flex items-center gap-3 rounded-2xl bg-secondary-container text-on-secondary-container py-3 px-4 text-sm font-label">
+            <span className="flex-1 min-w-0 break-words">{importStatus || notice || playback.playbackError}</span>
+            {importStatus ? (
+              <button type="button" className="font-semibold" onClick={() => importController.current?.abort()}>Cancel</button>
+            ) : notice ? (
+              <button type="button" className="font-semibold" onClick={() => setNotice('')}>Dismiss</button>
+            ) : (
+              <button type="button" className="font-semibold" onClick={playback.togglePlayPause}>Retry</button>
+            )}
+          </div>
+        )}
 
         <div
           className={`flex-1 overflow-auto pb-nav ${
@@ -931,10 +978,11 @@ export default function App() {
               exportProgress={exportProgress}
               onCancelExport={handleCancelExport}
               exportEngine={settings.exportEngine}
+              formatOptions={formatOptions}
               onExportEngineChange={(e) => updateSettings({ exportEngine: e })}
-              serverAvailable={serverCaps.available}
-              fastTtsAvailable={serverCaps.fastTts}
-              mlxGpuAvailable={serverCaps.mlxGpu}
+              serverAvailable={canExportOnServer}
+              fastTtsAvailable={canExportOnServer && serverCaps.fastTts}
+              mlxGpuAvailable={canExportOnServer && serverCaps.mlxGpu}
               onOpenSummary={() => setShowSummaryPanel(true)}
               autoScroll={settings.autoScroll}
               theme={settings.theme}
@@ -959,6 +1007,8 @@ export default function App() {
           {view === 'settings' && (
             <SettingsView
               settings={settings}
+              formatOptions={formatOptions}
+              ocr={serverCaps.ocr}
               onChange={updateSettings}
               modelStatus={playback.modelStatus}
               modelProgress={playback.modelProgress}
@@ -969,7 +1019,7 @@ export default function App() {
                 ['done', 'cancelled', 'error'].includes(j.status),
               )}
               serverAvailable={serverCaps.available}
-              fastTtsAvailable={serverCaps.fastTts}
+              fastTtsAvailable={canExportOnServer && serverCaps.fastTts}
               mlxGpuAvailable={serverCaps.mlxGpu}
               onStopBookPlayback={playback.haltPlayback}
             />
@@ -994,13 +1044,15 @@ export default function App() {
         <div
           role="status"
           aria-live="polite"
-          className="fixed bottom-[calc(var(--bottom-nav-h)+var(--safe-bottom)+16px)] md:bottom-6 right-4 md:right-6 z-40 max-w-sm rounded-2xl bg-surface-container-lowest text-on-surface shadow-2xl border border-secondary/30 px-4 py-3 flex items-center gap-3"
+          className="fixed bottom-[calc(var(--bottom-nav-h)+var(--safe-bottom)+110px)] lg:bottom-6 right-4 md:right-6 z-40 max-w-[calc(100%-2rem)] sm:max-w-sm rounded-2xl bg-surface-container-lowest text-on-surface shadow-2xl border border-secondary/30 px-4 py-3 flex items-center gap-3"
         >
           <div className="w-9 h-9 rounded-xl bg-secondary-container text-on-secondary-container flex items-center justify-center shrink-0">
             <Icon name="check_circle" className="text-[20px]" />
           </div>
           <div className="min-w-0 flex-1">
-            <div className="font-label text-xs font-bold">Audio ready</div>
+            <div className="font-label text-xs font-bold">
+              {encodingProgress != null ? `Encoding M4B · ${encodingProgress}%` : 'Audio ready'}
+            </div>
             <div className="font-label text-[11px] text-on-surface-variant truncate">
               {completionToast.title.replace(/\.(pdf|epub)$/i, '')}
             </div>

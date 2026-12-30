@@ -93,7 +93,7 @@ export default defineConfig({
       },
       workbox: {
         // Cache the app shell (JS/CSS/HTML) so it loads offline.
-        globPatterns: ['**/*.{js,css,html,svg,woff2}'],
+        globPatterns: ['**/*.{js,mjs,css,html,svg,woff2}'],
         navigateFallback: 'index.html',
         // transformers.js + ORT pushes our main bundle above Workbox's
         // 2 MiB default. Raise to 12 MiB so the app-shell precache still
@@ -102,13 +102,14 @@ export default defineConfig({
         maximumFileSizeToCacheInBytes: 12 * 1024 * 1024,
         runtimeCaching: [
           {
-            // Google Fonts — cache on first use so the UI looks right offline
-            urlPattern: /^https:\/\/fonts\.(googleapis|gstatic)\.com\/.*/i,
+            // Download the speech runtime only on first use in browser mode.
+            urlPattern: ({ url, sameOrigin }) => sameOrigin &&
+              /^\/(ort|assets)\/ort-wasm-.*\.wasm$/.test(url.pathname),
             handler: 'CacheFirst',
             options: {
-              cacheName: 'google-fonts',
-              expiration: { maxEntries: 20, maxAgeSeconds: 60 * 60 * 24 * 365 },
-              cacheableResponse: { statuses: [0, 200] },
+              cacheName: 'aa-wasm-v1',
+              expiration: { maxEntries: 4, maxAgeSeconds: 60 * 60 * 24 * 365 },
+              cacheableResponse: { statuses: [200] },
             },
           },
         ],
@@ -120,10 +121,6 @@ export default defineConfig({
       },
     }),
   ],
-  // No cross-origin-isolation headers — they block Google Fonts' icon files
-  // and WebGPU works fine without them. WASM falls back to single-threaded,
-  // which is still fast enough in practice for sentence-sized TTS.
-  //
   // Non-default port: the user commonly has 5173 in use. 5174 keeps us
   // out of their way. Override with `vite --port NNNN` if needed.
   // `host: true` binds 0.0.0.0 so phones on the same Wi-Fi can open the LAN URL

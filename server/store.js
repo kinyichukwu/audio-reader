@@ -12,6 +12,8 @@
  *       meta.json           — job metadata, chunk manifest, mp3File pointer
  *       chunk-00000.pcm|wav — synthesized audio chunks
  *       output.mp3          — assembled MP3 ready for instant download/playback
+ *       cover.jpeg|png      — optional source thumbnail, stored just once
+ *       output.m4b          — optional chaptered audiobook, published atomically
  *
  * Uses atomic write-then-rename so crashes or restarts never leave half-written
  * JSON files behind, and requires zero native dependencies.
@@ -424,6 +426,10 @@ export function createStore(dataRoot = process.env.DATA_DIR || resolve(__dirname
       title: job.title || 'Untitled',
       pdfName: job.pdfName || `${job.title || 'Untitled'}.pdf`,
       sentences: Array.isArray(job.sentences) ? job.sentences : [],
+      chapterStarts: job.chapterStarts,
+      chapters: job.chapters,
+      mp3Chapters: job.mp3Chapters,
+      coverType: job.coverType,
       state: Array.isArray(job.state) ? job.state : [],
       errors: Array.isArray(job.errors) ? job.errors : [],
       completed: Number(job.completed) || 0,
@@ -569,6 +575,22 @@ export function createStore(dataRoot = process.env.DATA_DIR || resolve(__dirname
       const sentences = Array.isArray(meta.sentences) ? meta.sentences : [];
       const defaultSampleRate = Number(meta.sampleRate) || FAST_SAMPLE_RATE;
 
+      // Speculatively encoded MP3 slices are scratch data. Only raw chunks
+      // and atomically renamed final outputs may be reused across restarts.
+      for (const file of await readdir(dir, { withFileTypes: true })) {
+        if (file.isDirectory() && /^_mp3-[A-Za-z0-9]{6}$/.test(file.name)) {
+          await rm(join(dir, file.name), { recursive: true, force: true }).catch(() => {});
+        }
+      }
+
+      const candidateM4b = join(dir, 'output.m4b');
+      await unlink(candidateM4b + '.tmp').catch(() => {});
+      await unlink(join(dir, 'chapters.ffmeta')).catch(() => {});
+      const m4bStat = await stat(candidateM4b).catch(() => null);
+      const m4bPath = m4bStat?.isFile() && m4bStat.size > 0 ? candidateM4b : null;
+      const coverType = (meta.coverType === 'png' || meta.coverType === 'jpeg') &&
+        await fileExists(join(dir, 'cover.' + meta.coverType)) ? meta.coverType : undefined;
+
       let mp3Path = null;
       const candidateMp3 = meta.mp3File ? join(dir, basename(meta.mp3File)) : join(dir, 'output.mp3');
       await unlink(`${candidateMp3}.tmp.mp3`).catch(() => {});
@@ -594,8 +616,8 @@ export function createStore(dataRoot = process.env.DATA_DIR || resolve(__dirname
       let totalAudioSec;
       let finishedAt = meta.finishedAt ?? null;
 
-      if (status === 'done' && mp3Path) {
-        // Preserve done jobs that already have mp3Path on disk with persisted stats untouched.
+      if (status === 'done' && (mp3Path || m4bPath)) {
+        // Keep completed encodes and their stats even if raw chunks were removed.
         const rawChunks = Array.isArray(meta.chunks) ? meta.chunks : [];
         chunks = new Array(sentences.length).fill(null);
         for (let i = 0; i < Math.min(rawChunks.length, sentences.length); i++) {
@@ -665,6 +687,11 @@ export function createStore(dataRoot = process.env.DATA_DIR || resolve(__dirname
         title: meta.title || 'Untitled',
         pdfName: meta.pdfName || `${meta.title || 'Untitled'}.pdf`,
         sentences,
+        chapterStarts: Array.isArray(meta.chapterStarts) ? meta.chapterStarts : [],
+        chapters: Array.isArray(meta.chapters) ? meta.chapters : undefined,
+        mp3Chapters: Array.isArray(meta.mp3Chapters) ? meta.mp3Chapters : undefined,
+        coverType,
+        m4bPath,
         chunks,
         state,
         errors,

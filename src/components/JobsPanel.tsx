@@ -4,6 +4,7 @@ import {
   deleteJob as deleteTtsJob,
   downloadJob as downloadTtsJob,
   formatEta,
+  getM4bProgress,
   listJobs,
   pauseJob as pauseTtsJob,
   resumeJob as resumeTtsJob,
@@ -115,17 +116,20 @@ const JobRow: React.FC<{
   onPlayJob?: (job: JobRecord) => void;
 }> = ({ job, onPlayJob }) => {
   const [mp3Progress, setMp3Progress] = useState<number | null>(null);
+  const m4bProgress = getM4bProgress(job.id);
   const pct = Math.round((job.completedCount / Math.max(1, job.totalSentences)) * 100);
   const etaSeconds = job.status === 'running' ? (job.etaSeconds ?? computeJobEtaSeconds(job)) : undefined;
   const etaLabel = etaSeconds != null && etaSeconds > 0 ? formatEta(etaSeconds) : '';
 
   return (
     <div className="rounded-2xl bg-surface-container-lowest p-4 shadow-ambient">
-      <div className="flex items-start justify-between gap-3">
+      <div className={`flex gap-3 ${job.status === 'done' ? 'flex-col' : 'items-start justify-between'}`}>
         <div className="min-w-0 flex-1">
           <div className="font-label text-sm font-semibold truncate">{job.title}</div>
           <div className="mt-0.5 text-[11px] font-label text-on-surface-variant flex gap-3 flex-wrap">
-            <span className={STATUS_COLOR[job.status]}>{STATUS_LABEL[job.status]}</span>
+            <span className={STATUS_COLOR[job.status]}>
+              {job.status === 'done' && job.failedCount ? 'Partial audio' : STATUS_LABEL[job.status]}
+            </span>
             <span>
               {job.completedCount} / {job.totalSentences} chunks
             </span>
@@ -135,7 +139,7 @@ const JobRow: React.FC<{
             </span>
           </div>
         </div>
-        <div className="flex gap-1 shrink-0">
+        <div className="flex flex-wrap items-center gap-1.5 shrink-0">
           {job.status === 'running' && (
             <>
               {!job.serverDownload && (
@@ -185,6 +189,17 @@ const JobRow: React.FC<{
               >
                 <Icon name="play_arrow" className="text-[18px]" />
               </button>
+              {job.m4bAvailable && !job.failedCount && (
+                <button
+                  type="button"
+                  title="Download M4B audiobook"
+                  disabled={m4bProgress !== undefined}
+                  onClick={() => downloadTtsJob(job.id, 'm4b').catch((err: Error) => alert(err.message))}
+                  className="px-3 h-8 rounded-full bg-secondary text-on-secondary font-label text-[11px] font-semibold disabled:opacity-60 disabled:cursor-wait"
+                >
+                  M4B{m4bProgress !== undefined && ` ${m4bProgress}%`}
+                </button>
+              )}
               <button
                 title={mp3Progress !== null ? `Encoding… ${mp3Progress}%` : 'Download MP3 (10x smaller)'}
                 disabled={mp3Progress !== null}
@@ -194,7 +209,7 @@ const JobRow: React.FC<{
                     .catch((err: Error) => alert(`MP3 Download failed: ${err.message}`))
                     .finally(() => setMp3Progress(null));
                 }}
-                className="w-8 h-8 rounded-full bg-secondary text-on-secondary flex items-center justify-center hover:scale-[.96] transition-transform disabled:opacity-60 disabled:cursor-wait disabled:scale-100 relative overflow-hidden"
+                className="px-3 h-8 rounded-full bg-surface-container-low text-on-surface flex items-center justify-center hover:bg-surface-container transition-colors disabled:opacity-60 disabled:cursor-wait relative overflow-hidden"
               >
                 {mp3Progress !== null ? (
                   <>
@@ -205,7 +220,7 @@ const JobRow: React.FC<{
                     <span className="relative text-[9px] font-bold">{mp3Progress}%</span>
                   </>
                 ) : (
-                  <span className="text-[9px] font-bold">MP3</span>
+                  <span className="text-[11px] font-semibold">MP3</span>
                 )}
               </button>
               <button
@@ -215,9 +230,9 @@ const JobRow: React.FC<{
                     alert(`WAV Download failed: ${err.message}`),
                   )
                 }
-                className="w-8 h-8 rounded-full bg-primary text-on-primary flex items-center justify-center hover:scale-[.96] transition-transform"
+                className="px-3 h-8 rounded-full bg-surface-container-low text-on-surface text-[11px] font-semibold hover:bg-surface-container transition-colors"
               >
-                <Icon name="download" className="text-[16px]" />
+                WAV
               </button>
             </>
           )}
@@ -235,7 +250,7 @@ const JobRow: React.FC<{
               }
               deleteTtsJob(job.id).catch(() => {});
             }}
-            className="w-8 h-8 rounded-full bg-surface-container-high flex items-center justify-center hover:bg-error-container transition-colors"
+            className="ml-auto w-8 h-8 rounded-full bg-surface-container-high flex items-center justify-center hover:bg-error-container transition-colors"
           >
             <Icon name="delete_outline" className="text-[16px]" />
           </button>
@@ -250,9 +265,14 @@ const JobRow: React.FC<{
         </div>
       )}
       {job.failedCount > 0 && (
-        <div className="mt-2 text-[11px] font-label text-error">
-          {job.failedCount} sentence{job.failedCount === 1 ? '' : 's'} failed — download will skip
-          them.
+        <div className="mt-2 flex items-center gap-2 flex-wrap text-xs font-label text-error">
+          <span>{job.failedCount} audio section{job.failedCount === 1 ? '' : 's'} failed.</span>
+          {job.serverDownload && (job.status === 'done' || job.status === 'error') && (
+            <button type="button" className="font-semibold underline underline-offset-2"
+              onClick={() => resumeTtsJob(job.id).catch((err: Error) => alert(err.message))}>
+              Retry failed sections
+            </button>
+          )}
         </div>
       )}
     </div>

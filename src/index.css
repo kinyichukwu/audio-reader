@@ -161,21 +161,6 @@ body {
 .font-body     { font-family: 'Work Sans', sans-serif; }
 .font-label    { font-family: 'Inter', sans-serif; }
 
-.material-symbols-outlined {
-  font-family: 'Material Symbols Outlined';
-  font-weight: normal;
-  font-style: normal;
-  line-height: 1;
-  letter-spacing: normal;
-  text-transform: none;
-  display: inline-block;
-  white-space: nowrap;
-  word-wrap: normal;
-  direction: ltr;
-  font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 24;
-  user-select: none;
-}
-
 /* Active-sentence highlight — warm amber per DESIGN.md §5 "Active Highlight" */
 .active-text {
   background-color: rgba(248, 160, 16, 0.28);

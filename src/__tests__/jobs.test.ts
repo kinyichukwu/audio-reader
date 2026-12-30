@@ -615,3 +615,72 @@ describe('jobs state machine', () => {
     expect(eta).toBe(10);
   });
 });
+
+describe('M4B export', () => {
+  it('keeps the pronunciation-adjusted chapter offsets and cover through restart', async () => {
+    const send = vi.mocked(fetch);
+    const meta = {
+      chapters: [{ title: 'Intro', startOffset: 0 }, { title: 'Two', startOffset: 8 }],
+      cover: 'data:image/jpeg;base64,abc',
+    };
+    send.mockResolvedValueOnce(ok({ ...defaults, jobId: 'audio', serverDownload: true, m4bAvailable: true }));
+    const job = await jobs.createJob({
+      ...meta, text: 'sequel. Two.', voice: 'af_heart', title: 'Test', pdfName: 'test.epub',
+      downloadFormat: 'm4b',
+    });
+    expect(JSON.parse(String(send.mock.calls[0][1]?.body))).toMatchObject(meta);
+    expect(job.downloadFormat).toBe('m4b');
+    send.mockResolvedValueOnce(ok({ jobs: [] }));
+    await jobs.resumeAll();
+    expect(jobs.getJobSnapshot(job.id)?.status).toBe('interrupted');
+    send.mockResolvedValueOnce(new Response(null, { status: 404 }))
+      .mockResolvedValueOnce(ok({ ...defaults, jobId: 'another', serverDownload: true, m4bAvailable: true }));
+    await jobs.resumeJob(job.id);
+    expect(JSON.parse(String(send.mock.calls[send.mock.calls.length - 1]?.[1]?.body))).toMatchObject(meta);
+  });
+
+  it('waits for the encoder, reports progress and issues just one download', async () => {
+    const send = vi.mocked(fetch);
+    send.mockResolvedValueOnce(ok({ jobs: [
+      { ...defaults, jobId: 'm4b', total: 3, completed: 3, failed: 0, status: 'done', serverDownload: true, m4bAvailable: true },
+    ] }));
+    await jobs.resumeAll();
+    const job = jobs.listJobs()[0];
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+    send.mockResolvedValueOnce(new Response(JSON.stringify({ progress: 0.4 }), {
+      status: 202, headers: { 'Content-Type': 'application/json' },
+    })).mockResolvedValueOnce(ok({ progress: 1 }));
+    try {
+      const download = jobs.downloadJob(job.id, 'm4b');
+      await jobs.downloadJob(job.id, 'm4b');
+      await vi.waitFor(() => expect(jobs.getM4bProgress(job.id)).toBe(40));
+      expect(click).not.toHaveBeenCalled();
+      await download;
+      expect(click).toHaveBeenCalledOnce();
+      expect((click.mock.contexts[0] as HTMLAnchorElement).href).toContain('/api/jobs/m4b/download?format=m4b');
+      expect(jobs.getM4bProgress(job.id)).toBeUndefined();
+    } finally {
+      click.mockRestore();
+    }
+  });
+
+  it('refuses to offer browser-only PCM as an M4B download', async () => {
+    const job = await createJobHelper();
+    await expect(jobs.downloadJob(job.id, 'm4b')).rejects.toThrow('ffmpeg');
+  });
+});
+
+it('retries only failed server sections and enables M4B when the job recovers', async () => {
+  const send = vi.mocked(fetch);
+  send.mockResolvedValueOnce(ok({ jobs: [
+    { ...defaults, jobId: 'retry', total: 3, completed: 2, failed: 1, status: 'done', serverDownload: true, m4bAvailable: false },
+  ] }));
+  await jobs.resumeAll();
+  const job = jobs.listJobs()[0];
+  send.mockResolvedValueOnce(ok({ status: 'running', total: 3, completed: 2, m4bAvailable: true }));
+  await jobs.resumeJob(job.id);
+  expect(send).toHaveBeenLastCalledWith('/api/jobs/retry/resume', { method: 'POST' });
+  expect(jobs.getJobSnapshot(job.id)).toMatchObject({
+    completedCount: 2, failedCount: 0, m4bAvailable: true, status: 'running',
+  });
+});

@@ -1,3 +1,4 @@
+import type { FormatOptions } from '../components/AudioFormatPicker';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import type { AnnotationRecord } from '../annotations';
 import type { ExportProgress } from '../export';
@@ -60,6 +61,7 @@ export const ReaderView: React.FC<{
   exporting: boolean;
   exportProgress: ExportProgress | null;
   onCancelExport: () => void;
+  formatOptions: FormatOptions;
   exportEngine: JobEngine;
   onExportEngineChange: (engine: JobEngine) => void;
   serverAvailable: boolean;
@@ -108,6 +110,7 @@ export const ReaderView: React.FC<{
   exporting,
   exportProgress,
   onCancelExport,
+  formatOptions,
   exportEngine,
   onExportEngineChange,
   serverAvailable,
@@ -162,6 +165,7 @@ export const ReaderView: React.FC<{
   const [activeMatchPos, setActiveMatchPos] = useState(0);
 
   const [noteEditorOpen, setNoteEditorOpen] = useState(false);
+  const [showMobileExport, setShowMobileExport] = useState(false);
   const [noteDraft, setNoteDraft] = useState('');
 
   const chapters = useMemo(() => activeDoc?.chapters ?? [], [activeDoc?.chapters]);
@@ -602,19 +606,32 @@ export const ReaderView: React.FC<{
             </form>
           )}
 
-          <div className="mt-6 lg:hidden">
-            <ExportAudioCard
-              exporting={exporting}
-              exportProgress={exportProgress}
-              onGenerate={onGenerateAudio}
-              onCancel={onCancelExport}
-              totalSentences={activeDoc.totalSentences}
-              exportEngine={exportEngine}
-              onExportEngineChange={onExportEngineChange}
-              serverAvailable={serverAvailable}
-              fastTtsAvailable={fastTtsAvailable}
-              mlxGpuAvailable={mlxGpuAvailable}
-            />
+          <div className="mt-4 lg:hidden">
+            <button type="button" aria-expanded={showMobileExport || exporting}
+              className="flex w-full items-center gap-2 rounded-xl bg-primary-container/70 px-4 py-3 text-on-primary-container text-sm font-label font-semibold"
+              onClick={() => setShowMobileExport(open => !open)} disabled={exporting}>
+              <Icon name="download" className="text-[18px]" />
+              Export audiobook
+              <span className="ml-auto text-xs">{formatOptions.selected.toUpperCase()}</span>
+              <Icon name={showMobileExport || exporting ? 'expand_less' : 'expand_more'} className="text-[18px]" />
+            </button>
+            {(showMobileExport || exporting) && (
+              <div className="mt-2">
+                <ExportAudioCard
+                  exporting={exporting}
+                  exportProgress={exportProgress}
+                  onGenerate={onGenerateAudio}
+                  onCancel={onCancelExport}
+                  totalSentences={activeDoc.totalSentences}
+                  formatOptions={formatOptions}
+                  exportEngine={exportEngine}
+                  onExportEngineChange={onExportEngineChange}
+                  serverAvailable={serverAvailable}
+                  fastTtsAvailable={fastTtsAvailable}
+                  mlxGpuAvailable={mlxGpuAvailable}
+                />
+              </div>
+            )}
           </div>
 
           {/* Paginated paragraphs */}
@@ -830,6 +847,7 @@ export const ReaderView: React.FC<{
             onGenerate={onGenerateAudio}
             onCancel={onCancelExport}
             totalSentences={activeDoc.totalSentences}
+            formatOptions={formatOptions}
             exportEngine={exportEngine}
             onExportEngineChange={onExportEngineChange}
             serverAvailable={serverAvailable}

@@ -92,6 +92,11 @@ beforeEach(async () => {
   vi.doMock('kokoro-js', () => {
     kokoroFactoryCalls += 1;
     return {
+      TextSplitterStream: class {
+        push = vi.fn();
+        flush = vi.fn();
+        close = vi.fn();
+      },
       KokoroTTS: {
         from_pretrained: vi.fn().mockResolvedValue(mockFakeTTS),
       },
@@ -304,7 +309,10 @@ describe('TTSEngine backend mode', () => {
     for await (const _chunk of engine.stream('Stream test.', 'bf_emma', undefined, 0.25)) {
       // drain
     }
-    expect(mockFakeTTS.stream).toHaveBeenCalledWith('Stream test.', {
+    const input = mockFakeTTS.stream.mock.calls[0][0];
+    expect(input.push).toHaveBeenCalledWith('Stream test.');
+    expect(input.close).toHaveBeenCalledOnce();
+    expect(mockFakeTTS.stream).toHaveBeenCalledWith(input, {
       voice: 'bf_emma',
       speed: 0.5,
     });
@@ -503,4 +511,16 @@ describe('TTSEngine backend mode', () => {
     expect(out[0].sentence).toBe('Split frame.');
     expect(Array.from(out[0].pcm)).toEqual([0.25, -0.5, 0.75]);
   });
+});
+
+it('falls back to WASM if the GPU adapter fails to initialize', async () => {
+  vi.stubGlobal('navigator', { gpu: {} });
+  const { KokoroTTS } = await import('kokoro-js');
+  const factory = vi.mocked(KokoroTTS.from_pretrained);
+  factory.mockRejectedValueOnce(new Error('No WebGPU adapter'));
+  const engine = ttsModule.TTSEngine.getInstance();
+  engine.setMode('browser');
+  await engine.loadModel('af_heart');
+  expect(factory.mock.calls.map(call => call[1]?.device)).toEqual(['webgpu', 'wasm']);
+  expect(engine.getStatus()).toBe('ready');
 });

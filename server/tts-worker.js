@@ -19,19 +19,11 @@
  * onnxruntime-node on macOS arm64. Plain `fork()` without shared
  * listeners is fine.
  *
- * Protocol (over process IPC):
- *   In:  { id, text, voice }                      — run inference
- *   Out: { id, ok: true,  pcm: number[], sampleRate: number }
- *        { id, ok: false, error: string }
- *   Out: { type: 'ready', pid }                    — after model load
- *
- * PCM crosses the IPC boundary as a plain array of numbers (IPC is JSON
- * over a pipe — no ArrayBuffer transfer). For ~5s of 24 kHz mono that's
- * 120 k Float32 samples → ~1.2 MB serialized. That's acceptable; the
- * previous worker_threads design transferred the buffer zero-copy, but
- * ORT's HandleScope bug rules out threads entirely.
+ * Live requests return Float32 PCM via structured clone. Jobs write Int16
+ * PCM on disk and return only the byte count and sample rate over IPC.
  */
 
+import { withKokoroLimits } from '../shared/kokoroLimits.js';
 import { rename, unlink, writeFile } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -67,7 +59,7 @@ async function boot() {
         }),
         AutoTokenizer.from_pretrained(MODEL_ID),
     ]);
-    tts = new KokoroTTS(model, tokenizer);
+    tts = withKokoroLimits(new KokoroTTS(model, tokenizer));
     process.send({ type: 'ready', pid: process.pid });
 }
 

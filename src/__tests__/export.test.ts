@@ -26,14 +26,6 @@ vi.mock('../tts', () => {
   };
 });
 
-vi.mock('../audio', () => ({
-  encodeWavFromChunks: vi
-    .fn()
-    .mockResolvedValue(new Blob([new Uint8Array(1024)], { type: 'audio/wav' })),
-  filenameFromPdfName: vi.fn().mockReturnValue('doc.wav'),
-  downloadBlob: vi.fn(),
-}));
-
 import { TTSEngine } from '../tts';
 import { exportDocumentAudio } from '../export';
 
@@ -73,7 +65,7 @@ describe('exportDocumentAudio mid-stream error handling', () => {
     expect(result.cancelled).toBe(false);
     expect(result.error).toBe('backend died mid-synthesis');
     expect(result.blob).toBeInstanceOf(Blob);
-    expect(result.blob.size).toBeGreaterThan(0);
+    expect(result.blob.size).toBe(44 + (240 * 2 + 3600) * 2);
   });
 
   /* 2. Stream throws before yielding anything → reject */
@@ -105,6 +97,6 @@ describe('exportDocumentAudio mid-stream error handling', () => {
     expect(result.partial).toBe(false);
     expect(result.cancelled).toBe(false);
     expect(result.error).toBeUndefined();
-    expect(result.blob.size).toBeGreaterThan(0);
+    expect(result.blob.size).toBe(44 + (240 * 3 + 3600 * 2) * 2);
   });
 });

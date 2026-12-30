@@ -76,8 +76,15 @@ export type JobStatus =
   ;
 
 export type JobEngine = 'auto' | 'fast' | 'kokoro';
+export type AudioFormat = 'mp3' | 'wav' | 'm4b';
 
-export interface JobRecord {
+interface BookMetadata {
+  chapters?: Array<{ title: string; startOffset: number }>;
+  cover?: string;
+  downloadFormat?: AudioFormat;
+}
+
+export interface JobRecord extends BookMetadata {
   /** Stable client-side id; also used as the IDB key. */
   id: string;
   /** Server's jobId. May differ if the job was re-created after 'interrupted'. */
@@ -92,6 +99,7 @@ export interface JobRecord {
   engine?: 'fast' | 'kokoro';
   /** When true, the server assembles & streams the final audio directly from disk. */
   serverDownload?: boolean;
+  m4bAvailable?: boolean;
   /** Cumulative audio duration in seconds (reported by server progress events). */
   audioSeconds?: number;
   /** Rolling estimated seconds remaining while running. */
@@ -113,7 +121,7 @@ export interface JobRecord {
   pdfName: string;
 }
 
-export interface CreateJobOpts {
+export interface CreateJobOpts extends BookMetadata {
   text: string;
   voice: string;
   title: string;
@@ -629,6 +637,8 @@ export async function createJob(opts: CreateJobOpts): Promise<JobRecord> {
       title: opts.title,
       pdfName: opts.pdfName,
       engine: opts.engine ?? 'auto',
+      chapters: opts.chapters,
+      cover: opts.cover,
       ...(resolvedSpeed !== undefined ? { speed: resolvedSpeed } : {}),
     }),
   });
@@ -638,6 +648,7 @@ export async function createJob(opts: CreateJobOpts): Promise<JobRecord> {
   }
   const data = await res.json() as {
     jobId: string;
+    m4bAvailable?: boolean;
     engine?: 'fast' | 'kokoro';
     serverDownload?: boolean;
     voice: string;
@@ -660,6 +671,10 @@ export async function createJob(opts: CreateJobOpts): Promise<JobRecord> {
     audioSeconds: 0,
     sentences: data.sentences,
     text: opts.text,
+    chapters: opts.chapters,
+    cover: opts.cover,
+    downloadFormat: opts.downloadFormat,
+    m4bAvailable: data.m4bAvailable,
     sampleRate: data.sampleRate,
     totalSentences: data.totalSentences,
     completedCount: 0,
@@ -679,6 +694,7 @@ export async function createJob(opts: CreateJobOpts): Promise<JobRecord> {
 
 interface ServerJobSummary {
   jobId: string;
+  m4bAvailable?: boolean;
   engine?: 'fast' | 'kokoro';
   serverDownload?: boolean;
   hasMp3?: boolean;
@@ -746,6 +762,7 @@ export async function resumeAll(): Promise<void> {
       ...j,
       engine: sj.engine ?? j.engine,
       serverDownload: sj.serverDownload ?? j.serverDownload,
+      m4bAvailable: sj.m4bAvailable,
       completedCount: sj.completed,
       failedCount: sj.failed,
       totalSentences: sj.total || j.totalSentences,
@@ -770,6 +787,7 @@ export async function resumeAll(): Promise<void> {
       voice: sj.voice || 'af_heart',
       engine: sj.engine,
       serverDownload: sj.serverDownload ?? true,
+      m4bAvailable: sj.m4bAvailable,
       audioSeconds: sj.totalAudioSec ?? 0,
       sentences: [],
       text: '',
@@ -801,9 +819,11 @@ export async function pauseJob(id: string): Promise<void> {
 export async function resumeJob(id: string): Promise<void> {
   const job = cache.get(id);
   if (!job) return;
-  if (job.status !== 'paused' && job.status !== 'interrupted') return;
+  const retryFailed = job.serverDownload && job.failedCount > 0 &&
+    (job.status === 'error' || job.status === 'done');
+  if (job.status !== 'paused' && job.status !== 'interrupted' && !retryFailed) return;
 
-  if (job.status === 'interrupted') {
+  if (job.status === 'interrupted' || retryFailed) {
     // First attempt true mid-book resume on the server (preserves existing
     // chunk-*.pcm / chunk-*.wav files and client IDB PCM).
     const resumeRes = await fetch(apiUrl(`/api/jobs/${job.serverJobId}/resume`), {
@@ -823,6 +843,7 @@ export async function resumeJob(id: string): Promise<void> {
         totalAudioSec?: number;
         engine?: 'fast' | 'kokoro';
         serverDownload?: boolean;
+        m4bAvailable?: boolean;
         sampleRate?: number;
         finishedAt?: number | null;
       };
@@ -837,6 +858,7 @@ export async function resumeJob(id: string): Promise<void> {
         ...job,
         engine: data.engine ?? job.engine,
         serverDownload: data.serverDownload ?? job.serverDownload,
+        m4bAvailable: data.m4bAvailable ?? job.m4bAvailable,
         status: nextStatus,
         completedCount:
           typeof data.completed === 'number' ? data.completed : job.completedCount,
@@ -888,6 +910,8 @@ export async function resumeJob(id: string): Promise<void> {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         text: restartText,
+        chapters: job.chapters,
+        cover: job.cover,
         voice: job.voice,
         title: job.title,
         pdfName: job.pdfName,
@@ -898,6 +922,7 @@ export async function resumeJob(id: string): Promise<void> {
     if (!res.ok) throw new Error('Failed to restart job on server.');
     const data = await res.json() as {
       jobId: string;
+      m4bAvailable?: boolean;
       engine?: 'fast' | 'kokoro';
       serverDownload?: boolean;
       totalSentences: number;
@@ -913,6 +938,7 @@ export async function resumeJob(id: string): Promise<void> {
     await saveAndNotify({
       ...job,
       serverJobId: data.jobId,
+      m4bAvailable: data.m4bAvailable,
       engine: data.engine ?? job.engine,
       serverDownload: data.serverDownload ?? job.serverDownload,
       sentences: data.sentences ?? job.sentences,
@@ -969,32 +995,70 @@ export async function deleteJob(id: string): Promise<void> {
   notify();
 }
 
-/**
- * Stitch every stored PCM chunk for a job into an audio file (WAV or MP3)
- * and trigger a streaming browser download.
- */
+const m4bProgress = new Map<string, number>();
+
+export function getM4bProgress(id: string): number | undefined {
+  return m4bProgress.get(id);
+}
+
+/** Request encoding once, then poll the same render until its file is ready. */
+async function prepareM4b(job: JobRecord): Promise<boolean> {
+  if (!job.serverDownload || !job.m4bAvailable) {
+    throw new Error('M4B requires a local server with ffmpeg.');
+  }
+  if (job.status !== 'done' || job.failedCount) {
+    throw new Error('M4B requires a complete audiobook with no failed sections.');
+  }
+  if (m4bProgress.has(job.id)) return false;
+  m4bProgress.set(job.id, 0);
+  notify();
+  try {
+    while (cache.get(job.id)?.status === 'done') {
+      const res = await fetch(apiUrl(`/api/jobs/${job.serverJobId}/m4b`), { method: 'POST' });
+      if (!isJsonResponse(res)) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err.error || `Could not prepare M4B (HTTP ${res.status}).`);
+      }
+      const { progress } = await res.json();
+      if (res.status === 200) return cache.get(job.id)?.status === 'done';
+      if (res.status !== 202) throw new Error('Unexpected M4B encoder response.');
+      m4bProgress.set(job.id, Math.max(0, Math.min(99, Math.floor((progress || 0) * 100))));
+      notify();
+      await delay(1000);
+    }
+    return false;
+  } finally {
+    m4bProgress.delete(job.id);
+    notify();
+  }
+}
+
+/** Stream a finished job to the browser's download manager. */
 export async function downloadJob(
   id: string,
-  format: 'wav' | 'mp3' = 'mp3',
+  format: AudioFormat = 'mp3',
   sentenceGapMs = 150,
   onProgress?: (pct: number) => void,
 ): Promise<void> {
   const job = cache.get(id);
   if (!job) throw new Error('job not found');
 
-  const filename = filenameFromPdfName(job.pdfName, format === 'mp3' ? '.mp3' : '.wav');
+  const filename = filenameFromPdfName(job.pdfName, '.' + format);
+  if (format === 'm4b' && !(await prepareM4b(job))) return;
 
   // Fast server-direct download: streams assembled MP3 (via native ffmpeg) or
   // WAV straight from disk to the browser's download manager — zero IDB reads,
   // zero browser RAM spikes, zero single-threaded JS lamejs encoding.
   if (job.serverDownload) {
-    const check = await fetch(apiUrl(`/api/jobs/${job.serverJobId}`));
-    if (check.status === 404) {
-      await markInterrupted(job.id);
-      throw new Error('Audio expired on server (server restarted). Click Restart to regenerate.');
-    }
-    if (!check.ok) {
-      throw new Error(`Server returned ${check.status} for job download.`);
+    if (format !== 'm4b') {
+      const check = await fetch(apiUrl(`/api/jobs/${job.serverJobId}`));
+      if (check.status === 404) {
+        await markInterrupted(job.id);
+        throw new Error('Audio expired on server (server restarted). Click Restart to regenerate.');
+      }
+      if (!check.ok) {
+        throw new Error(`Server returned ${check.status} for job download.`);
+      }
     }
     onProgress?.(50);
     const url =

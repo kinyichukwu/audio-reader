@@ -1,3 +1,4 @@
+import { AudioFormatPicker, type FormatOptions } from '../components/AudioFormatPicker';
 import React from 'react';
 import type { ExportProgress } from '../export';
 import { formatEta, type JobEngine } from '../jobs';
@@ -9,6 +10,7 @@ export const ExportAudioCard: React.FC<{
   onGenerate: () => void;
   onCancel: () => void;
   totalSentences: number;
+  formatOptions: FormatOptions;
   exportEngine: JobEngine;
   onExportEngineChange: (engine: JobEngine) => void;
   serverAvailable: boolean;
@@ -20,6 +22,7 @@ export const ExportAudioCard: React.FC<{
   onGenerate,
   onCancel,
   totalSentences,
+  formatOptions,
   exportEngine,
   onExportEngineChange,
   serverAvailable,
@@ -82,12 +85,10 @@ export const ExportAudioCard: React.FC<{
   const isFast = fastTtsAvailable && exportEngine === 'fast';
   const kokoroLabel = mlxGpuAvailable ? 'Kokoro (GPU + CPU)' : 'Kokoro (Neural)';
   const description = isFast
-    ? 'macOS native speech across all CPU cores with parallel ffmpeg MP3 encoding (~2–3 min for a 10-hour book, system voice).'
-    : mlxGpuAvailable
-      ? 'Real Kokoro-82M neural voice accelerated on both your Apple Silicon GPU (MLX) and all CPU cores, streamed straight from disk as MP3/WAV.'
-      : serverAvailable
-        ? 'Real Kokoro-82M neural voice synthesized on your local server and streamed straight from disk as MP3/WAV.'
-        : 'Synthesizes the entire document in-browser with Kokoro-82M and downloads an audio file for offline listening.';
+    ? 'Fast export uses your Mac’s system voice.'
+    : !serverAvailable
+      ? 'Keep this tab open while the browser creates your audiobook.'
+      : '';
 
   return (
     <div className="rounded-2xl p-5 bg-primary-container/70 border border-primary/20">
@@ -119,13 +120,14 @@ export const ExportAudioCard: React.FC<{
           ))}
         </div>
       )}
-      <p className="text-xs text-on-surface-variant mt-2.5 leading-relaxed">{description}</p>
+      {description && <p className="text-xs text-on-surface-variant mt-2.5 leading-relaxed">{description}</p>}
+      <div className="mt-3"><AudioFormatPicker {...formatOptions} /></div>
       <button
         onClick={onGenerate}
         className="mt-4 w-full py-2.5 rounded-full bg-primary text-on-primary font-label text-sm font-semibold flex items-center justify-center gap-2 hover:scale-[.98] transition-transform"
       >
         <Icon name="queue_music" className="text-[18px]" />
-        Convert &amp; Download Audio
+        Convert &amp; download {formatOptions.selected.toUpperCase()}
       </button>
     </div>
   );
